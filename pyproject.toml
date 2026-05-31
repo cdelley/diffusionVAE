@@ -6,12 +6,130 @@ requires = ["hatchling"]
 name = "diffusionVAE"
 version = "0.1.0"
 description = "Spatial genomics method using diffusion-based VAE for single-cell spatial transcriptomics."
+readme = "README.md"
 requires-python = ">=3.10"
+license = {file = "LICENSE"}
+authors = [
+    {name = "Cyrille Delley", email = "delleycyrille@gmail.com"},
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Natural Language :: English",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
 dependencies = [
     "scvi-tools>=1.2.0",
     "natsort",
     "matplotlib",
 ]
 
+[project.optional-dependencies]
+dev  = ["diffusionVAE[tests]", "pre-commit", "jupyter"]
+tests = ["pytest", "pytest-pretty", "coverage"]
+docs = [
+    "sphinx>=4.1",
+    "sphinx-book-theme>=1.0.1",
+    "sphinx_copybutton",
+    "sphinx-design",
+    "sphinx-autodoc-typehints",
+    "myst-parser",
+    "myst-nb",
+    "ipython",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/diffusionVAE"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+xfail_strict = true
+
+[tool.coverage.run]
+source = ["diffusionVAE"]
+omit = ["**/test_*.py"]
+
+[tool.ruff]
+src = ["src"]
+line-length = 99
+indent-width = 4
+target-version = "py312"
+
+exclude = [
+    ".bzr",
+    ".direnv",
+    ".eggs",
+    ".git",
+    ".git-rewrite",
+    ".hg",
+    ".mypy_cache",
+    ".nox",
+    ".pants.d",
+    ".pytype",
+    ".ruff_cache",
+    ".svn",
+    ".tox",
+    ".venv",
+    "__pypackages__",
+    "_build",
+    "buck-out",
+    "build",
+    "dist",
+    "node_modules",
+    "venv",
+]
+
+[tool.ruff.lint]
+select = [
+    "F",    # Pyflakes
+    "E",    # Pycodestyle errors
+    "W",    # Pycodestyle warnings
+    "I",    # isort
+    "D",    # pydocstyle
+    "B",    # flake8-bugbear
+    "TID",  # flake8-tidy-imports
+    "C4",   # flake8-comprehensions
+    "BLE",  # flake8-blind-except
+    "UP",   # pyupgrade
+    "RUF100", # unused noqa directives
+    "PT",   # pytest style
+    "NPY",  # numpy formatting
+    "TCH",  # flake8-type-checking
+    "FA",   # flake8-future-annotations
+]
+ignore = [
+    "E741",   # allow I, O, l as variable names (I = identity matrix)
+    "D104",   # missing docstring in public package
+    "D100",   # missing docstring in public module
+    "D107",   # missing docstring in __init__
+    "B008",   # function calls in argument defaults (fine for immutable defaults)
+    "D400",   # first line should end with a period
+    "D401",   # first line in imperative mood
+    "D213",   # docstring should start after opening triple quote
+    "PT011",  # raising ValueError is sufficient in tests
+    "NPY002", # np.random functions are fine
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "numpy"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["D"]
+"*/__init__.py" = ["F401"]
+
+[tool.ruff.format]
+docstring-code-format = true
+quote-style = "double"
+indent-style = "space"
+skip-magic-trailing-comma = false
+line-ending = "auto"
+
+[tool.ruff.lint.flake8-type-checking]
+exempt-modules = []
+strict = true
