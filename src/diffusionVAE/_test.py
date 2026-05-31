@@ -255,8 +255,12 @@ class make_test_data(DiffusionDecoder):
             self.n_spots = len(self.encodings)
         
     def plot_test_data(self) -> None:
-        """
-        Plots the generated test data for visualization.
+        """Plot the generated test data for visual inspection.
+
+        Produces a three-panel figure showing the spatial layout of array
+        spots and cells (coloured by total tag count), the tag-rate matrix
+        for the first 32 cells, and the count matrix for the first 32 cells,
+        plus a ranked total-rate curve comparing signal and signal-plus-noise.
         """
         fig = plt.figure(figsize=(24,6))
         ax = fig.add_subplot(1,3,1)

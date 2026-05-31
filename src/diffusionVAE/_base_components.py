@@ -7,27 +7,26 @@ import collections
 from scvi.nn import one_hot
 
 class flexFCLayers(nn.Module):
-    """    
-    A helper class to build fully-connected layers for a neural network.
+    """Fully-connected layer stack with per-layer width control and covariate injection.
 
-    In contrast to the original scVI-tools implementation, this class allows
-    for a varying number of nodes per layer.
+    Extends the scVI-tools ``FCLayers`` design to support an arbitrary number
+    of nodes per hidden layer, specified as a list rather than a fixed width
+    and depth.
 
     Parameters
     ----------
-    n_in : int
-        The dimensionality of the input.
-    n_out : int
-        The dimensionality of the output.
-    hidden_dims : List[int], default=[128]
-        List of the number of nodes per hidden layer.
-        E.g., [128, 64] encodes 2 hidden layers of 128 then 64 nodes.
-    n_cat_list : Iterable[int], optional
-        A list containing, for each category of interest,
-        the number of categories. Each category will be
-        included using a one-hot encoding.
-    dropout_rate : float, default=0.1
-        Dropout rate to apply to each of the hidden layers.
+    n_in
+        Dimensionality of the input.
+    n_out
+        Dimensionality of the output.
+    hidden_dims
+        Number of nodes in each hidden layer, e.g. ``[128, 64]`` gives two
+        hidden layers of width 128 then 64.
+    n_cat_list
+        A list containing, for each category of interest, the number of
+        categories. Each category is included via one-hot encoding.
+    dropout_rate
+        Dropout rate applied to each hidden layer.
     use_batch_norm : bool, default=True
         Whether to have `BatchNorm` layers or not.
     use_layer_norm : bool, default=False
@@ -54,7 +53,7 @@ class flexFCLayers(nn.Module):
         use_activation: bool = True,
         bias: bool = True,
         inject_covariates: bool = True,
-        activation_fn: Type[nn.Module] = nn.ReLU,
+        activation_fn: Type[nn.Module] = nn.GELU,
     ):
         super().__init__()
         self.inject_covariates = inject_covariates
@@ -97,12 +96,32 @@ class flexFCLayers(nn.Module):
         )
 
     def inject_into_layer(self, layer_num: int) -> bool:
-        """Helper to determine if covariates should be injected."""
+        """Return whether covariates should be concatenated at the given layer.
+
+        Parameters
+        ----------
+        layer_num
+            Zero-based index of the layer.
+
+        Returns
+        -------
+        bool
+            ``True`` if covariates should be injected at this layer.
+        """
         user_cond = layer_num == 0 or (layer_num > 0 and self.inject_covariates)
         return user_cond
 
     def set_online_update_hooks(self, hook_first_layer: bool = True) -> None:
-        """Set online update hooks."""
+        """Register gradient hooks for online (partial) fine-tuning.
+
+        Freezes the non-covariate weight gradients in all linear layers so
+        that only the covariate embedding columns are updated during fine-tuning.
+
+        Parameters
+        ----------
+        hook_first_layer
+            If ``False``, skip registering hooks on the first layer.
+        """
         self.hooks = []
 
         def _hook_fn_weight(grad):

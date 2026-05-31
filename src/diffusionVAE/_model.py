@@ -344,24 +344,23 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
     
     @staticmethod
     def optimizer_creator(module_parts: Dict[str, Any]) -> Dict[str, torch.optim.Optimizer]:
-        """
-        this appears not working currently
+        """Create per-component optimisers with differentiated learning rates.
 
-        The goal here is to implement different training rates for the NN in the amortized inference
-        of the local params and the shared global params.
-        
-        
-        Creates optimizers with different training rates for various parts of the neural network.
+        Intended to allow slower updates for the noise encoder and faster
+        updates for the diffusion constant, decoupling their convergence
+        dynamics. Not currently wired into the training loop.
 
         Parameters
         ----------
-        module_parts : Dict[str, Any]
-            Parts of the module for which to create optimizers.
+        module_parts
+            Mapping from component name to its parameter group or module.
+            Expected keys: ``"noise_encoder"``, ``"diff_const"``.
 
         Returns
         -------
-        Dict[str, torch.optim.Optimizer]
-            Dictionary of optimizers for each module part.
+        dict
+            Mapping from component name to its :class:`torch.optim.Adam`
+            optimiser.
         """
         learning_rates = {
             'noise_encoder': 0.00001,
