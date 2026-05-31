@@ -1,22 +1,10 @@
-from typing import (
-    Callable, 
-    Iterable, 
-    List, 
-    Literal, 
-    Optional, 
-    Union, 
-    Sequence, 
-    Dict, 
-    Any, 
-    Tuple
-)
+from collections.abc import Iterable, Sequence
+from typing import Any, Literal
 
 import numpy as np
 import torch
 from anndata import AnnData
-
 from scvi import REGISTRY_KEYS
-from scvi.model.base import BaseModelClass, UnsupervisedTrainingMixin, VAEMixin
 from scvi.data import AnnDataManager
 from scvi.data.fields import (
     CategoricalJointObsField,
@@ -25,11 +13,14 @@ from scvi.data.fields import (
     NumericalJointObsField,
     NumericalObsField,
 )
+from scvi.model.base import BaseModelClass, UnsupervisedTrainingMixin, VAEMixin
 
 from ._module import DiffusionModuleVB, NoiseModel
 
+
 class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
-    """
+    """Diffusion Model implementation.
+
     Implements a Variational Inference model for spatial single-cell experiments
     using diffusion-based spatial encoding.
 
@@ -48,11 +39,12 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
     grid_oversampling : float, default=1.0
         Oversampling rate for the grid used in spatial encoding.
     method : Optional[Literal["VB", "MLE"]], default="MLE"
-        Method for inference, either 'VB' (Variational Bayes) or 'MLE' (Maximum Likelihood Estimation).
+        Method for inference, either 'VB' (Variational Bayes) or
+        'MLE' (Maximum Likelihood Estimation).
     module_kwargs : dict
         Additional keyword arguments for the diffusion module.
     """
-    
+
     #_module_cls = DiffusionVAE
     #_data_splitter_cls = DataSplitter
     #_training_plan_cls = AdversarialTrainingPlan
@@ -64,23 +56,25 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         spot_encoding: Iterable,
         spot_xpos: Iterable,
         spot_ypos: Iterable,
-        layer_dims: List[int] = [96,10],
+        layer_dims: list[int] = None,
         grid_oversampling: float = 1.0,
         grid_x_offset: float = 0.0,
         grid_y_offset: float = 0.0,
-        method: Optional[Literal["VB", "MLE"]] = "MLE",
+        method: Literal["VB", "MLE"] | None = "MLE",
          **module_kwargs,
     ):
+        if layer_dims is None:
+            layer_dims = [96, 10]
         super().__init__(adata)
-        
+
         # params
         self.method = method
         self.spot_encoding = spot_encoding
         self.spot_xpos = spot_xpos
         self.spot_ypos = spot_ypos
-        
+
         noise_dist = NoiseModel.get_average(adata.X)
-        
+
         self.module = DiffusionModuleVB(
             n_input=self.summary_stats.n_vars,
             layer_dims = layer_dims,
@@ -96,20 +90,18 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             **module_kwargs,
         )
         self._model_summary_string = (
-            "Diffusion Model with the following params: \nn_latent: {}"
-        ).format(
-            np.sum(layer_dims),
+            f"Diffusion Model with the following params: \nn_latent: {np.sum(layer_dims)}"
         )
         self.init_params_ = self._get_init_params(locals())
-        
+
     @classmethod
     def setup_anndata(
         cls,
         adata: AnnData,
-        batch_key: Optional[str] = None,
-        layer: Optional[str] = None,
+        batch_key: str | None = None,
+        layer: str | None = None,
         **kwargs,
-    ) -> Optional[AnnData]:
+    ) -> AnnData | None:
         """
         Prepares an AnnData object for use with the DiffusionVI model.
 
@@ -123,13 +115,12 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             Specifies which layer of the AnnData object to use.
         **kwargs
             Additional keyword arguments passed to the setup method.
-        
+
         Returns
         -------
         Optional[AnnData]
             The prepared AnnData object, if applicable.
         """
-        
         setup_method_args = cls._get_setup_method_args(**locals())
         anndata_fields = [
             LayerField(REGISTRY_KEYS.X_KEY, layer, is_count_data=True),
@@ -145,20 +136,20 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         )
         adata_manager.register_fields(adata, **kwargs)
         cls.register_manager(adata_manager)
-        
+
     @torch.inference_mode()
     def get_latent_representation(
         self,
-        adata: Optional[AnnData] = None,
-        indices: Optional[Sequence[int]] = None,
+        adata: AnnData | None = None,
+        indices: Sequence[int] | None = None,
         give_mean: bool = True,
         mc_samples: int = 5000,
-        batch_size: Optional[int] = None,
+        batch_size: int | None = None,
         return_dist: bool = False,
-        set_diff_const: Optional[float] = None,
-        set_noise_epsilon: Optional[float] = None,
+        set_diff_const: float | None = None,
+        set_noise_epsilon: float | None = None,
         logpostprob_output: bool = False,
-    ) -> Dict:
+    ) -> dict:
         """
         Computes the latent representation of cells.
 
@@ -175,15 +166,17 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         batch_size : Optional[int]
             Batch size for data loading. If None, uses the default scvi setting.
         return_dist : bool, default=False
-            If True, returns the distribution's mean and variance. Ignores `give_mean` and `mc_samples`.
+            If True, returns the distribution's mean and variance. Ignores `give_mean` and
+            `mc_samples`.
         set_diff_const : Optional[float]
             Sets a specific diffusion constant.
         set_noise_epsilon : Optional[float]
             Sets a specific noise epsilon.
         logpostprob_output: bool = False
-            if the logpostprob distribution over the array should be returned for each cell. Defaults to False 
-            as this array is n-grid-points * n-cells and can get large. 
-            
+            if the logpostprob distribution over the array should be returned for each cell.
+            Defaults to False
+            as this array is n-grid-points * n-cells and can get large.
+
         Returns
         -------
         'latents' Dict containing the posterior parameters:
@@ -192,16 +185,16 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             latents['xy_map']               The xy MAP position estimate
             latents['xy_err']               The xy uncertainty in the estimate
             latents['xy_mle']               The xy MLE position estimate
-            Optionl: latents['logpostprob'] The log posterior probability distribution for each cell across all xy
+            Optionl: latents['logpostprob'] The log posterior probability distribution for
+                each cell across all xy
         """
-        
         self._check_if_trained(warn=True)
 
         adata = self._validate_anndata(adata)
         dataloader = self._make_data_loader(
             adata=adata, indices=indices, batch_size=batch_size
         )
-        
+
         latents = {
             'diffusion_constant': [],
             'noise_epsilon': [],
@@ -215,33 +208,33 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         for tensors in dataloader:
             inference_inputs = self.module._get_inference_input(tensors)
             inference_outputs = self.module.inference(**inference_inputs)
-            
+
             generative_input = self.module._get_generative_input(tensors, inference_outputs)
             scale = generative_input['scale']
             noise_dist = generative_input['lambda_noise']
-            
+
             xy = inference_outputs['z']
             if self.method == "VB":
                 diff_const = inference_outputs["diff_dist"].sample([mc_samples])
                 noise_epsilon = inference_outputs["noise_epsilon_dist"].sample([mc_samples])
-                
+
                 mean_diff_const = diff_const.mean(dim=0)
                 mean_noise_epsilon = noise_epsilon.mean(dim=0)
-                    
+
             elif self.method == "MLE":
                 mean_diff_const = inference_outputs["diff_const"]
                 mean_noise_epsilon = inference_outputs["noise_epsilon"]
-            
+
             if set_diff_const is not None:
                 mean_diff_const = mean_diff_const * 0 + set_diff_const
             if set_noise_epsilon is not None:
                 mean_noise_epsilon = mean_noise_epsilon * 0 + set_noise_epsilon
-                
-            # currently we always use the mean of the latent parameters and 
+
+            # currently we always use the mean of the latent parameters and
             # not fully propagate their uncertainty into cell position inference
             observed_counts = tensors[REGISTRY_KEYS.X_KEY]
             generative_outputs = self.module.generative(
-                xy, 
+                xy,
                 mean_diff_const,
                 mean_noise_epsilon,
                 scale,
@@ -257,14 +250,14 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             llik, logpostprob = self.module.post_prob(observed_counts, expected_counts_dist)
             x_map, y_map, xy_err = self.module.position_and_variance(logpostprob, xy)
             x_mle, y_mle = self.module.MLE_position_estimate(logpostprob, xy)
-            
+
             if not give_mean and self.method == "VB":
                 out_diff_const = diff_const
                 out_noise_epsilon = noise_epsilon
             else:
                 out_diff_const = mean_diff_const
                 out_noise_epsilon = mean_noise_epsilon
-                
+
             latents['diffusion_constant'].append(out_diff_const.cpu().numpy())
             latents['noise_epsilon'].append(out_noise_epsilon.cpu().numpy())
             latents['xy_map'].append(torch.stack([x_map, y_map]).cpu().numpy())
@@ -275,7 +268,7 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             if self.method == "VB":
                 latents['diffusion_dist_params'].append(inference_outputs["diff_params"].cpu().numpy())
                 latents['noise_dist_params'].append(inference_outputs["noise_params"].cpu().numpy())
-        
+
         latents['diffusion_constant'] = np.array(latents['diffusion_constant']).mean(axis=0)
         latents['noise_epsilon'] = np.concatenate(latents['noise_epsilon'], axis=-1)
         latents['xy_map'] = np.concatenate(latents['xy_map'], axis=-1).T
@@ -284,21 +277,25 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         if logpostprob_output:
             latents['logpostprob'] = np.concatenate(latents['logpostprob'], axis=0)
         if self.method == "VB":
-            latents['diffusion_dist_params'] = np.array(latents['diffusion_dist_params']).mean(axis=0)
+            latents['diffusion_dist_params'] = np.array(
+                latents['diffusion_dist_params']
+            ).mean(axis=0)
             latents['noise_dist_params'] = np.concatenate(latents['noise_dist_params'], axis=0)
         return latents
-    
+
 
     def get_simple_position_estimate(
-        self, 
-        adata: Optional[AnnData] = None,
-        indices: Optional[Sequence[int]] = None,
-        batch_size: Optional[int] = None,
+        self,
+        adata: AnnData | None = None,
+        indices: Sequence[int] | None = None,
+        batch_size: int | None = None,
     ):
-        """
-        Provides a simple position estimate by mapping the count vector against the tag encoding scheme.
-        Each cell is assigned to the position of the array spot which is encoded by the two most abundant 
-        tags on the cell. If the pair of two highest tags isn't encoded np.nan is assigned.
+        """Derive smplisitc position estimate.
+
+        Provides a simple position estimate by mapping the count vector against the tag encoding
+        scheme. Each cell is assigned to the position of the array spot which is encoded by the
+        two most abundant tags on the cell. If the pair of two highest tags isn't encoded np.nan
+        is assigned.
 
         Parameters
         ----------
@@ -312,17 +309,16 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         Returns
         -------
         np.ndarray
-            2D Array of estimated positions. 
+            2D Array of estimated positions.
         """
-        
         adata = self._validate_anndata(adata)
         dataloader = self._make_data_loader(
             adata=adata, indices=indices, batch_size=batch_size
         )
-        
+
         len_spot_encoding = len(self.spot_encoding[0])
         spots = [set(t) for t in self.spot_encoding]
-        
+
         pos_x = []
         pos_y = []
         assigned, failed = 0, 0
@@ -341,9 +337,9 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
                     failed += 1
         print(f'assigned {assigned} cells to position, {failed} cells failed')
         return np.array([pos_x, pos_y]).T
-    
+
     @staticmethod
-    def optimizer_creator(module_parts: Dict[str, Any]) -> Dict[str, torch.optim.Optimizer]:
+    def optimizer_creator(module_parts: dict[str, Any]) -> dict[str, torch.optim.Optimizer]:
         """Create per-component optimisers with differentiated learning rates.
 
         Intended to allow slower updates for the noise encoder and faster
@@ -370,7 +366,10 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         optimizers = {}
         for part_name, part_params in module_parts.items():
             if part_name == 'noise_encoder':
-                optimizer = torch.optim.Adam(part_params.parameters(), lr=learning_rates['noise_encoder'])
+                optimizer = torch.optim.Adam(
+                    part_params.parameters(),
+                    lr=learning_rates['noise_encoder']
+                )
             elif part_name == 'diff_const':
                 optimizer = torch.optim.Adam([part_params], lr=learning_rates['diff_const'])
             else:

@@ -1,10 +1,10 @@
-from typing import List, Iterable, Optional, Type
+import collections
+from collections.abc import Iterable
 
 import torch
-from torch import nn
-import collections
-
 from scvi.nn import one_hot
+from torch import nn
+
 
 class flexFCLayers(nn.Module):
     """Fully-connected layer stack with per-layer width control and covariate injection.
@@ -45,16 +45,18 @@ class flexFCLayers(nn.Module):
         self,
         n_in: int,
         n_out: int,
-        hidden_dims: List[int] = [128],
-        n_cat_list: Optional[Iterable[int]] = None,
+        hidden_dims: list[int] = None,
+        n_cat_list: Iterable[int] | None = None,
         dropout_rate: float = 0.1,
         use_batch_norm: bool = True,
         use_layer_norm: bool = False,
         use_activation: bool = True,
         bias: bool = True,
         inject_covariates: bool = True,
-        activation_fn: Type[nn.Module] = nn.GELU,
+        activation_fn: type[nn.Module] = nn.GELU,
     ):
+        if hidden_dims is None:
+            hidden_dims = [128]
         super().__init__()
         self.inject_covariates = inject_covariates
         layers_dim = [n_in] + hidden_dims + [n_out]
@@ -77,7 +79,8 @@ class flexFCLayers(nn.Module):
                                 n_out,
                                 bias=bias,
                             ),
-                            # non-default params come from defaults in original Tensorflow implementation
+                            # non-default params come from defaults in
+                            # original Tensorflow implementation
                             nn.BatchNorm1d(n_out, momentum=0.01, eps=0.001)
                             if use_batch_norm
                             else None,
@@ -89,7 +92,7 @@ class flexFCLayers(nn.Module):
                         ),
                     )
                     for i, (n_in, n_out) in enumerate(
-                        zip(layers_dim[:-1], layers_dim[1:])
+                        zip(layers_dim[:-1], layers_dim[1:], strict=False)
                     )
                 ]
             )
@@ -163,13 +166,13 @@ class flexFCLayers(nn.Module):
             tensor of shape ``(n_out,)``
         """
         # This list may contain unused indices for flexibility across different scenarios
-        one_hot_cat_list = []  
+        one_hot_cat_list = []
 
         if len(self.n_cat_list) > len(cat_list):
             raise ValueError(
                 "nb. categorical args provided doesn't match init. params."
             )
-        for n_cat, cat in zip(self.n_cat_list, cat_list):
+        for n_cat, cat in zip(self.n_cat_list, cat_list, strict=False):
             if n_cat and cat is None:
                 raise ValueError("cat not provided while n_cat != 0 in init. params.")
             if n_cat > 1:  # n_cat = 1 will be ignored - no additional information

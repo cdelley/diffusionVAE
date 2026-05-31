@@ -1,20 +1,15 @@
+from collections.abc import Callable, Iterable
 from typing import (
-    Callable,
-    Iterable,
-    List,
     Literal,
-    Optional,
-    Union,
 )
 
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-from torch import nn
-from torch.distributions import Beta, Gamma, LogNormal, Normal, kl_divergence
-
 from scvi import REGISTRY_KEYS
 from scvi.module.base import BaseModuleClass, LossOutput, auto_move_data
+from torch import nn
+from torch.distributions import Beta, Gamma, LogNormal, Normal, kl_divergence
 
 from ._base_components import flexFCLayers
 
@@ -59,14 +54,16 @@ class Encoder(nn.Module):
         n_input: int,
         n_output: int,
         n_cat_list: Iterable[int] = None,
-        hidden_dims: List[int] = [128],
+        hidden_dims: list[int] = None,
         dropout_rate: float = 0.1,
         distribution: str = "normal",
         var_eps: float = 1e-4,
-        var_activation: Optional[Callable] = None,
+        var_activation: Callable | None = None,
         return_dist: bool = False,
         **kwargs,
     ):
+        if hidden_dims is None:
+            hidden_dims = [128]
         super().__init__()
 
         self.distribution = distribution
@@ -150,11 +147,11 @@ class DiffusionDecoder(nn.Module):
 
     def __init__(
         self,
-        encodings: List,
+        encodings: list,
         encoding_x: torch.Tensor,
         encoding_y: torch.Tensor,
-        rel_tag_concentration: Union[float, torch.Tensor] = 1.0,
-        rel_spot_concentration: Union[float, torch.Tensor] = 1.0,
+        rel_tag_concentration: float | torch.Tensor = 1.0,
+        rel_spot_concentration: float | torch.Tensor = 1.0,
         **kwargs,
     ):
         super().__init__()
@@ -169,7 +166,7 @@ class DiffusionDecoder(nn.Module):
         self.n_labels = len(self.encoding_map)
         self.n_spots = len(encodings)
 
-        if isinstance(rel_spot_concentration, (int, float)):
+        if isinstance(rel_spot_concentration, int | float):
             self.rel_spot_concentration = (
                 torch.ones(self.n_spots, dtype=torch.float32) * rel_spot_concentration
             )
@@ -178,9 +175,9 @@ class DiffusionDecoder(nn.Module):
 
     def forward(
         self,
-        z: Union[None, torch.Tensor],
+        z: None | torch.Tensor,
         diffusion_constant: float,
-        precomputed_distances: Union[None, torch.Tensor] = None,
+        precomputed_distances: None | torch.Tensor = None,
         *cat_list: int,
     ):
         """Compute expected tag-count rates for candidate cell positions.
@@ -303,7 +300,7 @@ class NoiseModel(nn.Module):
     """
 
     @staticmethod
-    def get_average(tag_counts: List[float]):
+    def get_average(tag_counts: list[float]):
         """Compute the normalised mean tag profile from a count matrix.
 
         Parameters
@@ -392,18 +389,20 @@ class DiffusionModuleVB(BaseModuleClass):
         encoding_x: Iterable[int],
         encoding_y: Iterable[int],
         n_cat_list: Iterable[int] = None,
-        layer_dims: List[int] = [64, 12],
+        layer_dims: list[int] = None,
         grid_approximation: bool = True,
         grid_oversampling: float = 1.0,
         grid_x_offset: float = 0.0,
         grid_y_offset: float = 0.0,
         normalized_noise_dist: Iterable[float] = None,
-        method: Optional[Literal["VB", "MLE"]] = "MLE",
+        method: Literal["VB", "MLE"] | None = "MLE",
         dist_eps: float = 1e-8,
-        loss_agregation: Optional[Callable] = None,
-        prior_diff_const: Optional[torch.distributions.Distribution] = Gamma(10, 20),
-        prior_noise_const: Optional[torch.distributions.Distribution] = Beta(1.0, 1.0),
+        loss_agregation: Callable | None = None,
+        prior_diff_const: torch.distributions.Distribution | None = Gamma(10, 20),
+        prior_noise_const: torch.distributions.Distribution | None = Beta(1.0, 1.0),
     ):
+        if layer_dims is None:
+            layer_dims = [64, 12]
         super().__init__()
 
         self.grid_approximation = grid_approximation
@@ -483,7 +482,7 @@ class DiffusionModuleVB(BaseModuleClass):
             ``(batch_size, n_input)``.
         """
         x = tensors[REGISTRY_KEYS.X_KEY]
-        return dict(x=x)
+        return {"x": x}
 
     @auto_move_data
     def inference(self, x):
@@ -524,25 +523,25 @@ class DiffusionModuleVB(BaseModuleClass):
             noise_epsilon_dist = Beta(noise_params[:, 0], noise_params[:, 1])
             noise_epsilon = noise_epsilon_dist.rsample()
 
-            out_dict = dict(
-                noise_epsilon=noise_epsilon,
-                diff_const=diff_const,
-                z=z,
-                diff_params=diff_params,
-                noise_params=noise_params,
-                diff_dist=diff_dist,
-                noise_epsilon_dist=noise_epsilon_dist,
-            )
+            out_dict = {
+                "noise_epsilon": noise_epsilon,
+                "diff_const": diff_const,
+                "z": z,
+                "diff_params": diff_params,
+                "noise_params": noise_params,
+                "diff_dist": diff_dist,
+                "noise_epsilon_dist": noise_epsilon_dist,
+            }
 
         elif self.method == "MLE":
             diff_const = self.exp_transform(self.diff_const)[0]
             noise_epsilon = self.sigmoid_transform(noise_params.ravel())
 
-            out_dict = dict(
-                noise_epsilon=noise_epsilon,
-                diff_const=diff_const,
-                z=z,
-            )
+            out_dict = {
+                "noise_epsilon": noise_epsilon,
+                "diff_const": diff_const,
+                "z": z,
+            }
 
         return out_dict
 
@@ -572,17 +571,26 @@ class DiffusionModuleVB(BaseModuleClass):
         lambda_noise = self.normalized_noise_dist
         precomputed_distances = self.precomputed_distances if self.grid_approximation else None
 
-        return dict(
-            z=z,
-            scale=scale,
-            noise_epsilon=noise_epsilon,
-            diff_const=diff_const,
-            lambda_noise=lambda_noise,
-            precomputed_distances=precomputed_distances,
-        )
+        return {
+            "z": z,
+            "scale": scale,
+            "noise_epsilon": noise_epsilon,
+            "diff_const": diff_const,
+            "lambda_noise": lambda_noise,
+            "precomputed_distances": precomputed_distances,
+        }
 
     @auto_move_data
-    def generative(self, z, diff_const, noise_epsilon, scale, lambda_noise, precomputed_distances, **kwargs):
+    def generative(
+        self,
+        z,
+        diff_const,
+        noise_epsilon,
+        scale,
+        lambda_noise,
+        precomputed_distances,
+        **kwargs
+    ):
         """Run the generative model.
 
         Computes expected tag counts for each candidate position by combining
@@ -636,14 +644,14 @@ class DiffusionModuleVB(BaseModuleClass):
         expected_counts_dist = torch.distributions.Poisson(lambda_scaled)
         expected_counts = expected_counts_dist.sample()
 
-        return dict(
-            lambda_signal=lambda_signal,
-            lambda_noise=lambda_noise,
-            lambda_combined=lambda_combined,
-            lambda_scaled=lambda_scaled,
-            expected_counts_dist=expected_counts_dist,
-            expected_counts=expected_counts,
-        )
+        return {
+            "lambda_signal": lambda_signal,
+            "lambda_noise": lambda_noise,
+            "lambda_combined": lambda_combined,
+            "lambda_scaled": lambda_scaled,
+            "expected_counts_dist": expected_counts_dist,
+            "expected_counts": expected_counts,
+        }
 
     def loss(
         self,
@@ -813,7 +821,7 @@ class DiffusionModuleVB(BaseModuleClass):
         return mle_pos_x, mle_pos_y
 
     def E_loglik_post(self, loglik, logpostprob):
-        """Compute the posterior-weighted expected log-likelihood per cell.
+        r"""Compute the posterior-weighted expected log-likelihood per cell.
 
         Evaluates :math:`\\sum_p \\log p(x \\mid z_p) \\cdot p(z_p \\mid x)`
         for each cell — the marginal log-likelihood approximated via the
@@ -857,9 +865,9 @@ class DiffusionModuleVB(BaseModuleClass):
 
         fig, ax = plt.subplots(1, 2, figsize=(6, 3))
         ax[0].plot(np.arange(0, 10, 0.01), np.exp(gamma_dist))
-        ax[0].set_title("diffusion prior ({})".format(self.prior_diffusion))
+        ax[0].set_title(f"diffusion prior ({self.prior_diffusion})")
         ax[1].plot(torch.arange(0, 1, 0.01), np.exp(beta_dist))
-        ax[1].set_title("noise prior ({})".format(self.prior_noise))
+        ax[1].set_title(f"noise prior ({self.prior_noise})")
         if show:
             plt.show()
         else:
