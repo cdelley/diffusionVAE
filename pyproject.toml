@@ -1,0 +1,17 @@
+[build-system]
+build-backend = "hatchling.build"
+requires = ["hatchling"]
+
+[project]
+name = "diffusionVAE"
+version = "0.1.0"
+description = "Spatial genomics method using diffusion-based VAE for single-cell spatial transcriptomics."
+requires-python = ">=3.10"
+dependencies = [
+    "scvi-tools>=1.2.0",
+    "natsort",
+    "matplotlib",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/diffusionVAE"]
