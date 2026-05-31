@@ -37,7 +37,7 @@ class flexFCLayers(nn.Module):
         Whether to learn bias in linear layers or not.
     inject_covariates : bool, default=True
         Whether to inject covariates in each layer, or just the first (default).
-    activation_fn : nn.Module, default=nn.ReLU
+    activation_fn : nn.Module, default=nn.GELU
         The activation function to use.
     """
 

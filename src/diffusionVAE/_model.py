@@ -45,11 +45,6 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         Additional keyword arguments for the diffusion module.
     """
 
-    #_module_cls = DiffusionVAE
-    #_data_splitter_cls = DataSplitter
-    #_training_plan_cls = AdversarialTrainingPlan
-    #_train_runner_cls = TrainRunner
-
     def __init__(
         self,
         adata: AnnData,

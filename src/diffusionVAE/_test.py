@@ -14,7 +14,7 @@ class make_test_data(DiffusionDecoder):
     """
     A class to generate dummy data for the diffusionVAE model.
 
-    This class extends the DiffusionEncoder to simulate spatial count data,
+    This class extends :class:`DiffusionDecoder` to simulate spatial count data,
     which can be used for testing and validation purposes.
 
     Parameters
@@ -27,15 +27,15 @@ class make_test_data(DiffusionDecoder):
         Additional keyword arguments for the diffusion model.
     downsample : int, default=0
         Number of data points to downsample to. If 0, no downsampling is performed.
-    encoding_dict : Dict = None:
-        Dictionary output from utils.encoding_converters() or None. If None
-        random pattern will be generated.
-    lambda_noise : Union[float, Iterable[float]], default=0
-        Noise level or an array of noise levels for the count data.
-    approach : Literal["abs", "rel"] = "abs"
-        if 'abs' lambda_noise is treated as average background rate. If 'rel'
-        lambda_noise is the ratio of the background contribution ti the total
-        counts and must be in the range [0,1]
+    encoding_dict
+        Dictionary output from :meth:`encoding_converters.from_scienion_print_file`,
+        or ``None`` to generate a random array pattern.
+    lambda_noise
+        Noise level (scalar) or per-tag noise array.
+    approach
+        ``"abs"`` — ``lambda_noise`` is an absolute background rate.
+        ``"rel"`` — ``lambda_noise`` is the fractional background contribution
+        and must be in ``[0, 1]``.
     n_labels : int, default=96
         Number of different labels/tags.
     max_n_spots : int, default=48

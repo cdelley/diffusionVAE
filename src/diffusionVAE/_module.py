@@ -143,6 +143,7 @@ class DiffusionDecoder(nn.Module):
     rel_spot_concentration
         Relative concentration of spots. A scalar sets a uniform concentration
         across all spots; an array allows per-spot weighting.
+        Not yet implemented — stored but not applied during forward pass.
     """
 
     def __init__(
@@ -372,7 +373,7 @@ class DiffusionModuleVB(BaseModuleClass):
     dist_eps
         Small positive constant added to distribution parameters to ensure
         strict positivity.
-    loss_agregation
+    loss_aggregation
         Aggregation function applied across cells when computing the scalar
         loss. Defaults to :func:`torch.mean`.
     prior_diff_const
@@ -397,7 +398,7 @@ class DiffusionModuleVB(BaseModuleClass):
         normalized_noise_dist: Iterable[float] = None,
         method: Literal["VB", "MLE"] | None = "MLE",
         dist_eps: float = 1e-8,
-        loss_agregation: Callable | None = None,
+        loss_aggregation: Callable | None = None,
         prior_diff_const: torch.distributions.Distribution | None = Gamma(10, 20),
         prior_noise_const: torch.distributions.Distribution | None = Beta(1.0, 1.0),
     ):
@@ -430,7 +431,7 @@ class DiffusionModuleVB(BaseModuleClass):
 
         self.exp_transform = torch.exp
         self.sigmoid_transform = torch.nn.Sigmoid()
-        self.loss_agregation = torch.mean if loss_agregation is None else loss_agregation
+        self.loss_aggregation = torch.mean if loss_aggregation is None else loss_aggregation
 
         if method == "VB":
             self.diff_params = nn.Parameter(torch.rand(2), requires_grad=True)
@@ -507,9 +508,10 @@ class DiffusionModuleVB(BaseModuleClass):
         if self.grid_approximation:
             z = self.xy_grid
         else:
-            pass
+            raise NotImplementedError("Only grid_approximation=True is currently supported.")
 
-        aux_latents = self.auxilary_encoder(x)
+        x_ = torch.log(1 + x)
+        aux_latents = self.auxilary_encoder(x_)
         noise_params = self.noise_encoder(aux_latents)
 
         if self.method == "VB":
@@ -689,7 +691,7 @@ class DiffusionModuleVB(BaseModuleClass):
 
         llik, logpostprob = self.post_prob(observed_counts, expected_counts_dist)
         E_loglik_post_per_cell = self.E_loglik_post(llik, logpostprob)
-        E_loglik_post = self.loss_agregation(E_loglik_post_per_cell)
+        E_loglik_post = self.loss_aggregation(E_loglik_post_per_cell)
 
         if self.method == "VB":
             diff_dist = inference_outputs["diff_dist"]
@@ -698,7 +700,7 @@ class DiffusionModuleVB(BaseModuleClass):
             kl_divergence_diffusion = kl_divergence(diff_dist, self.prior_diffusion)
             kl_divergence_noise = kl_divergence(noise_epsilon_dist, self.prior_noise)
             kl_divergence_complete = (
-                self.loss_agregation(kl_divergence_noise) + kl_divergence_diffusion
+                self.loss_aggregation(kl_divergence_noise) + kl_divergence_diffusion
             )
             elbo = E_loglik_post - kl_divergence_complete
             loss = -elbo
@@ -720,8 +722,8 @@ class DiffusionModuleVB(BaseModuleClass):
             )
 
         elif self.method == "MLE":
-            log_prob_diff_const = self.loss_agregation(self.prior_diffusion.log_prob(diff_const))
-            log_prob_noise_e = self.loss_agregation(self.prior_noise.log_prob(noise_epsilon))
+            log_prob_diff_const = self.loss_aggregation(self.prior_diffusion.log_prob(diff_const))
+            log_prob_noise_e = self.loss_aggregation(self.prior_noise.log_prob(noise_epsilon))
 
             loss = -(E_loglik_post + log_prob_diff_const + log_prob_noise_e)
             loss_out = LossOutput(
