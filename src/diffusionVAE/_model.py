@@ -14,8 +14,17 @@ from scvi.data.fields import (
     NumericalObsField,
 )
 from scvi.model.base import BaseModelClass, UnsupervisedTrainingMixin, VAEMixin
+from torch.distributions import MultivariateNormal, kl_divergence
 
 from ._module import DiffusionModuleVB, NoiseModel
+from ._pretrain import (
+    bbox_of,
+    encoder_input,
+    grid_distillation_targets,
+    make_default_samplers,
+    simulate_position_batch,
+)
+from ._pretrain import as_mvn as _as_mvn
 
 
 class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
@@ -56,6 +65,9 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         grid_x_offset: float = 0.0,
         grid_y_offset: float = 0.0,
         method: Literal["VB", "MLE"] | None = "MLE",
+        position_inference: Literal["grid", "encoder"] = "grid",
+        condition_on_D: bool = True,
+        full_cov: bool = False,
          **module_kwargs,
     ):
         if layer_dims is None:
@@ -64,6 +76,7 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
 
         # params
         self.method = method
+        self.position_inference = position_inference
         self.spot_encoding = spot_encoding
         self.spot_xpos = spot_xpos
         self.spot_ypos = spot_ypos
@@ -82,6 +95,9 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             grid_y_offset = grid_y_offset,
             normalized_noise_dist = noise_dist,
             method = method,
+            position_inference = position_inference,
+            condition_on_D = condition_on_D,
+            full_cov = full_cov,
             **module_kwargs,
         )
         self._model_summary_string = (
@@ -190,6 +206,11 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             adata=adata, indices=indices, batch_size=batch_size
         )
 
+        if self.module.position_inference == "encoder":
+            return self._encoder_latent_representation(
+                dataloader, give_mean, mc_samples, set_diff_const, set_noise_epsilon
+            )
+
         latents = {
             'diffusion_constant': [],
             'noise_epsilon': [],
@@ -278,6 +299,167 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             latents['noise_dist_params'] = np.concatenate(latents['noise_dist_params'], axis=0)
         return latents
 
+    @torch.inference_mode()
+    def _encoder_latent_representation(
+        self, dataloader, give_mean, mc_samples, set_diff_const, set_noise_epsilon
+    ):
+        """Read positions straight from the amortised encoder (no grid marginalisation)."""
+        xy_map, xy_err, diff_const_l, noise_eps_l = [], [], [], []
+        for tensors in dataloader:
+            out = self.module.inference(**self.module._get_inference_input(tensors))
+            z_dist = out["z_dist"]
+
+            if self.method == "VB":
+                mean_diff_const = out["diff_dist"].sample([mc_samples]).mean(0)
+                mean_noise_epsilon = out["noise_epsilon_dist"].sample([mc_samples]).mean(0)
+            else:
+                mean_diff_const = out["diff_const"]
+                mean_noise_epsilon = out["noise_epsilon"]
+            if set_diff_const is not None:
+                mean_diff_const = mean_diff_const * 0 + set_diff_const
+            if set_noise_epsilon is not None:
+                mean_noise_epsilon = mean_noise_epsilon * 0 + set_noise_epsilon
+
+            xy_map.append(z_dist.mean.cpu().numpy())
+            xy_err.append(z_dist.variance.sum(-1).sqrt().cpu().numpy())
+            diff_const_l.append(np.atleast_1d(np.asarray(mean_diff_const.cpu())))
+            noise_eps_l.append(np.asarray(mean_noise_epsilon.cpu()).ravel())
+
+        xy_map = np.concatenate(xy_map, axis=0)
+        return {
+            'diffusion_constant': float(np.mean(np.concatenate(diff_const_l))),
+            'noise_epsilon': np.concatenate(noise_eps_l),
+            'xy_map': xy_map,
+            'xy_err': np.concatenate(xy_err),
+            'xy_mle': xy_map,
+        }
+
+    def pretrain_encoder(
+        self,
+        signal: Literal["synthetic", "distill", "both"] = "synthetic",
+        teacher_model: "DiffusionVI | None" = None,
+        n_steps: int = 2000,
+        batch_size: int = 256,
+        lr: float = 1e-3,
+        loss: Literal["gaussian_nll", "mse"] = "gaussian_nll",
+        l1_weight: float = 0.0,
+        D_range: tuple[float, float] | None = None,
+        epsilon_range: tuple[float, float] | None = None,
+        libsize_range: tuple[float, float] | None = None,
+        device: str | None = None,
+        log_every: int = 100,
+    ) -> dict:
+        """Supervised pretraining of the position encoder (before ELBO fine-tuning).
+
+        Optimises only the position encoder via a plain Adam loop, freezing the
+        rest of the module and restoring requires-grad afterwards so the standard
+        :meth:`train` can fine-tune the whole model.
+
+        Parameters
+        ----------
+        signal
+            ``"synthetic"`` regresses encoder output to ground-truth positions of
+            decoder-simulated cells; ``"distill"`` matches the per-cell Gaussian
+            distilled from ``teacher_model``'s grid posterior; ``"both"`` sums them.
+        teacher_model
+            A trained grid-mode :class:`DiffusionVI` (required for distillation).
+        loss
+            ``"gaussian_nll"`` (calibrated) or ``"mse"`` (point) for the synthetic term.
+        l1_weight
+            Optional L1 stabiliser on the predicted mean for the synthetic term.
+        D_range, epsilon_range, libsize_range
+            Override the augmentation samplers (else priors / empirical depth).
+
+        Returns
+        -------
+        dict
+            ``{"loss": [...], "rmse": [...]}`` training history.
+        """
+        if self.module.position_inference != "encoder":
+            raise ValueError("pretrain_encoder requires position_inference='encoder'.")
+        if signal in ("distill", "both") and teacher_model is None:
+            raise ValueError(f"signal={signal!r} requires a grid-mode teacher_model.")
+
+        device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        module = self.module.to(device)
+
+        # Freeze all but the position encoder; remember state to restore later.
+        enc_ids = {id(p) for p in module.position_encoder.parameters()}
+        if module.full_cov:
+            enc_ids |= {id(p) for p in module.position_chol_head.parameters()}
+        saved = {id(p): p.requires_grad for p in module.parameters()}
+        for p in module.parameters():
+            p.requires_grad_(id(p) in enc_ids)
+        optimizer = torch.optim.Adam(
+            [p for p in module.parameters() if p.requires_grad], lr=lr
+        )
+
+        bbox = bbox_of(module)
+        D_sampler, eps_sampler, lib_sampler = make_default_samplers(
+            self, D_range, epsilon_range, libsize_range
+        )
+
+        d_counts = d_mean = d_cov = d_D = None
+        if signal in ("distill", "both"):
+            targets = grid_distillation_targets(teacher_model)
+            ok = torch.tensor(np.isfinite(targets["fit_residual"]))
+            d_counts = targets["counts"][ok].to(device)
+            d_mean = targets["mean_xy"][ok].to(device)
+            jitter = 1e-4 * torch.eye(2, device=device)
+            d_cov = targets["cov"][ok].to(device) + jitter
+            d_D = targets["diff_const"]
+
+        history = {"loss": [], "rmse": []}
+        module.train()
+        for step in range(n_steps):
+            optimizer.zero_grad()
+            total = torch.zeros((), device=device)
+            rmse = None
+
+            if signal in ("synthetic", "both"):
+                batch = simulate_position_batch(
+                    module, batch_size, bbox, D_sampler, eps_sampler, lib_sampler, device
+                )
+                z_dist, _ = module._encode_position(
+                    encoder_input(module, batch["counts"], batch["D"])
+                )
+                mvn = _as_mvn(z_dist)
+                if loss == "mse":
+                    term = ((mvn.mean - batch["true_xy"]) ** 2).sum(-1).mean()
+                else:
+                    term = -mvn.log_prob(batch["true_xy"]).mean()
+                if l1_weight:
+                    term = term + l1_weight * (mvn.mean - batch["true_xy"]).abs().mean()
+                total = total + term
+                rmse = ((mvn.mean - batch["true_xy"]) ** 2).sum(-1).sqrt().mean().item()
+
+            if signal in ("distill", "both"):
+                idx = torch.randint(0, d_counts.shape[0], (batch_size,), device=device)
+                z_dist, _ = module._encode_position(
+                    encoder_input(module, d_counts[idx], d_D)
+                )
+                student = _as_mvn(z_dist)
+                teacher = MultivariateNormal(d_mean[idx], covariance_matrix=d_cov[idx])
+                total = total + kl_divergence(teacher, student).mean()
+                if rmse is None:
+                    rmse = (
+                        ((student.mean - d_mean[idx]) ** 2).sum(-1).sqrt().mean().item()
+                    )
+
+            total.backward()
+            optimizer.step()
+            history["loss"].append(float(total))
+            history["rmse"].append(rmse)
+            if log_every and (step % log_every == 0 or step == n_steps - 1):
+                print(
+                    f"[pretrain {signal}] step {step}: "
+                    f"loss={float(total):.4f} rmse={rmse:.4f}"
+                )
+
+        for p in module.parameters():
+            p.requires_grad_(saved[id(p)])
+        module.eval()
+        return history
 
     def get_simple_position_estimate(
         self,

@@ -60,6 +60,9 @@ class make_test_data(DiffusionDecoder):
         n_labels: int = 96,
         max_n_spots: int = 48,
         hexagonal: bool = False,
+        fit_to_array: bool = False,
+        fit_margin: float = 0.0,
+        plot: bool = True,
         seed: int = 7,
         **kwargs,
     ):
@@ -68,16 +71,7 @@ class make_test_data(DiffusionDecoder):
             diffusion_model_kwargs = {}
         self.lambda_noise = lambda_noise
 
-        # generate the target shape
-        self.generate_data(**kwargs)
-        z = torch.tensor(np.array([self.x_img, self.y_img]).T)
-        if downsample:
-            z = z[:downsample]
-            self.x_img = self.x_img[:downsample]
-            self.y_img = self.y_img[:downsample]
-
-
-        # generate a dummy encoding
+        # build the encoding/array first so the shape can optionally be fit to it
         if encoding_dict is None:
             self.make_array(
                 n_labels,
@@ -92,6 +86,18 @@ class make_test_data(DiffusionDecoder):
             self.n_labels = len({i for tup in self.encodings for i in tup})
             self.n_spots = len(self.encodings)
 
+        # generate the target shape (ground-truth cell positions)
+        self.generate_data(**kwargs)
+        if fit_to_array:
+            # Rescale the shape so the cells lie within the array bounding box.
+            # Useful for benchmarking, where positions must be localisable.
+            self._fit_shape_to_array(margin=fit_margin)
+
+        z = torch.tensor(np.array([self.x_img, self.y_img]).T)
+        if downsample:
+            z = z[:downsample]
+            self.x_img = self.x_img[:downsample]
+            self.y_img = self.y_img[:downsample]
 
         # generate tag counts
         if approach == "abs":
@@ -142,7 +148,8 @@ class make_test_data(DiffusionDecoder):
         self.adata = adata
 
         # make some plots
-        self.plot_test_data()
+        if plot:
+            self.plot_test_data()
 
     def generate_data(
         self,
@@ -154,6 +161,11 @@ class make_test_data(DiffusionDecoder):
         radius_circle1: int = 41,
         radius_circle2: int = 22,
         radius_circle3: int = 13,
+        crescent1_center: tuple[float, float] = (16, -40),
+        crescent2_center: tuple[float, float] = (-10, 10),
+        circle1_center: tuple[float, float] = (3, 1),
+        circle2_center: tuple[float, float] = (11, 9),
+        circle3_center: tuple[float, float] = (-17, 15),
         seed: int = 0,
     ) -> None:
         """
@@ -177,28 +189,38 @@ class make_test_data(DiffusionDecoder):
             Radius of the second circle.
         radius_circle3 : int, default=13
             Radius of the third circle.
+        crescent1_center, crescent2_center : tuple of float
+            (x, y) centres of the two interdigitating crescents.
+        circle1_center, circle2_center, circle3_center : tuple of float
+            (x, y) centres of the three concentric circles.
         seed : int, default=0
             Seed for the random number generator.
+
+        Notes
+        -----
+        The component centres span a wide range by default; pass
+        ``fit_to_array=True`` to :class:`make_test_data` to rescale the shape
+        into the array bounding box (so the cells are localisable).
         """
         np.random.seed(seed)
         # generate some target shape
         # Generate interdigitating demi-circles
         angle_range = np.linspace(0, np.pi, num_points)
-        crescent1_x = radius * np.cos(angle_range) + np.random.normal(16, 2, num_points)
-        crescent1_y = radius * np.sin(angle_range) + np.random.normal(-40 , 2, num_points)
-        crescent2_x = -radius * np.cos(angle_range) + np.random.normal(-10, 2, num_points)
-        crescent2_y = -radius * np.sin(angle_range) + np.random.normal(10, 2, num_points)
+        crescent1_x = radius * np.cos(angle_range) + np.random.normal(crescent1_center[0], 2, num_points)
+        crescent1_y = radius * np.sin(angle_range) + np.random.normal(crescent1_center[1], 2, num_points)
+        crescent2_x = -radius * np.cos(angle_range) + np.random.normal(crescent2_center[0], 2, num_points)
+        crescent2_y = -radius * np.sin(angle_range) + np.random.normal(crescent2_center[1], 2, num_points)
 
         # Generate circles within each other
         angle_range_circle1 = np.linspace(0, 2 * np.pi, num_points_circle1)
         angle_range_circle2 = np.linspace(0, 2 * np.pi, num_points_circle2)
         angle_range_circle3 = np.linspace(0, 2 * np.pi, num_points_circle3)
-        circle1_x = radius_circle1 * np.cos(angle_range_circle1) + 3
-        circle1_y = radius_circle1 * np.sin(angle_range_circle1) + 1
-        circle2_x = radius_circle2 * np.cos(angle_range_circle2) + 11
-        circle2_y = radius_circle2 * np.sin(angle_range_circle2) + 9
-        circle3_x = radius_circle3 * np.cos(angle_range_circle3) - 17
-        circle3_y = radius_circle3 * np.sin(angle_range_circle3) + 15
+        circle1_x = radius_circle1 * np.cos(angle_range_circle1) + circle1_center[0]
+        circle1_y = radius_circle1 * np.sin(angle_range_circle1) + circle1_center[1]
+        circle2_x = radius_circle2 * np.cos(angle_range_circle2) + circle2_center[0]
+        circle2_y = radius_circle2 * np.sin(angle_range_circle2) + circle2_center[1]
+        circle3_x = radius_circle3 * np.cos(angle_range_circle3) + circle3_center[0]
+        circle3_y = radius_circle3 * np.sin(angle_range_circle3) + circle3_center[1]
 
         # stack the point clouds
         x_img = np.hstack([crescent1_x, crescent2_x, circle1_x, circle2_x, circle3_x])
@@ -210,6 +232,23 @@ class make_test_data(DiffusionDecoder):
         np.random.shuffle(_shuffle_idx)
         self.y_img = y_img[_shuffle_idx]
         self.x_img = x_img[_shuffle_idx]
+
+    def _fit_shape_to_array(self, margin: float = 0.0) -> None:
+        """Linearly rescale the ground-truth shape into the array bounding box.
+
+        Each axis is min-max scaled independently to the spot extent, optionally
+        shrunk by ``margin`` (a fraction of the extent) on each side. Requires
+        ``self.x_enc`` / ``self.y_enc`` to be set (i.e. the array built first).
+        """
+        for img_attr, enc in (("x_img", self.x_enc), ("y_img", self.y_enc)):
+            v = np.asarray(getattr(self, img_attr), dtype=float)
+            lo, hi = float(np.min(enc)), float(np.max(enc))
+            rng = hi - lo
+            lo, hi = lo + margin * rng, hi - margin * rng
+            vmin, vmax = v.min(), v.max()
+            if vmax > vmin:
+                v = (v - vmin) / (vmax - vmin) * (hi - lo) + lo
+            setattr(self, img_attr, v)
 
     def make_array(
         self,

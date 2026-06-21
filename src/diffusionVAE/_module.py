@@ -9,7 +9,14 @@ import torch
 from scvi import REGISTRY_KEYS
 from scvi.module.base import BaseModuleClass, LossOutput, auto_move_data
 from torch import nn
-from torch.distributions import Beta, Gamma, LogNormal, Normal, kl_divergence
+from torch.distributions import (
+    Beta,
+    Gamma,
+    LogNormal,
+    MultivariateNormal,
+    Normal,
+    kl_divergence,
+)
 
 from ._base_components import flexFCLayers
 
@@ -397,6 +404,9 @@ class DiffusionModuleVB(BaseModuleClass):
         grid_y_offset: float = 0.0,
         normalized_noise_dist: Iterable[float] = None,
         method: Literal["VB", "MLE"] | None = "MLE",
+        position_inference: Literal["grid", "encoder"] = "grid",
+        condition_on_D: bool = True,
+        full_cov: bool = False,
         dist_eps: float = 1e-8,
         loss_aggregation: Callable | None = None,
         prior_diff_const: torch.distributions.Distribution | None = Gamma(10, 20),
@@ -408,6 +418,9 @@ class DiffusionModuleVB(BaseModuleClass):
 
         self.grid_approximation = grid_approximation
         self.method = method
+        self.position_inference = position_inference
+        self.condition_on_D = condition_on_D
+        self.full_cov = full_cov
         self.dist_eps = dist_eps
         self.encoding_x = torch.Tensor(encoding_x)
         self.encoding_y = torch.Tensor(encoding_y)
@@ -468,6 +481,35 @@ class DiffusionModuleVB(BaseModuleClass):
             _sum_noise = torch.tensor(normalized_noise_dist).sum()
             self.normalized_noise_dist = torch.tensor(normalized_noise_dist) / _sum_noise
 
+        if position_inference == "encoder":
+            # Amortised NN position encoder mapping tag counts -> 2D position.
+            # Reuses the generic Encoder (diagonal Gaussian head); full_cov adds a
+            # Cholesky head on the same encoder body for a rotated covariance.
+            self.position_encoder = Encoder(
+                n_input=n_input + int(condition_on_D),
+                n_output=2,
+                hidden_dims=layer_dims,
+                return_dist=True,
+            )
+            if full_cov:
+                self.position_chol_head = nn.Linear(layer_dims[-1], 3)
+
+            # Broad spatial prior over z, spanning the array bounding box.
+            center = torch.tensor(
+                [
+                    (self.encoding_x.min() + self.encoding_x.max()) / 2,
+                    (self.encoding_y.min() + self.encoding_y.max()) / 2,
+                ]
+            )
+            span = torch.tensor(
+                [
+                    (self.encoding_x.max() - self.encoding_x.min()),
+                    (self.encoding_y.max() - self.encoding_y.min()),
+                ]
+            ).clamp_min(dist_eps)
+            self.register_buffer("position_center", center)
+            self.register_buffer("position_span", span)
+
     def _get_inference_input(self, tensors):
         """Extract inference inputs from the minibatch tensor dictionary.
 
@@ -505,11 +547,6 @@ class DiffusionModuleVB(BaseModuleClass):
             VB mode additionally contains ``{"diff_params", "noise_params",
             "diff_dist", "noise_epsilon_dist"}``.
         """
-        if self.grid_approximation:
-            z = self.xy_grid
-        else:
-            raise NotImplementedError("Only grid_approximation=True is currently supported.")
-
         x_ = torch.log(1 + x)
         aux_latents = self.auxilary_encoder(x_)
         noise_params = self.noise_encoder(aux_latents)
@@ -528,7 +565,6 @@ class DiffusionModuleVB(BaseModuleClass):
             out_dict = {
                 "noise_epsilon": noise_epsilon,
                 "diff_const": diff_const,
-                "z": z,
                 "diff_params": diff_params,
                 "noise_params": noise_params,
                 "diff_dist": diff_dist,
@@ -542,10 +578,59 @@ class DiffusionModuleVB(BaseModuleClass):
             out_dict = {
                 "noise_epsilon": noise_epsilon,
                 "diff_const": diff_const,
-                "z": z,
             }
 
+        # Resolve the candidate cell positions z: either the fixed grid
+        # (marginalised by post_prob) or the amortised encoder posterior.
+        if self.position_inference == "encoder":
+            enc_in = x_
+            if self.condition_on_D:
+                log_d = (
+                    torch.log(diff_const.clamp_min(self.dist_eps))
+                    .reshape(1, 1)
+                    .expand(x_.shape[0], 1)
+                )
+                enc_in = torch.cat([x_, log_d], dim=-1)
+            z_dist, z = self._encode_position(enc_in)
+            out_dict["z"] = z
+            out_dict["z_dist"] = z_dist
+        else:
+            if not self.grid_approximation:
+                raise NotImplementedError(
+                    "grid position inference requires grid_approximation=True."
+                )
+            out_dict["z"] = self.xy_grid
+
         return out_dict
+
+    def _encode_position(self, enc_in):
+        """Encode counts (optionally with log D) to a 2D position distribution.
+
+        Returns ``(z_dist, z)`` where ``z_dist`` is a diagonal :class:`Normal`
+        (default) or a full-covariance :class:`MultivariateNormal` when
+        ``full_cov=True``, and ``z`` is a reparameterised sample of shape
+        ``(batch_size, 2)``.
+        """
+        if not self.full_cov:
+            return self.position_encoder(enc_in)
+
+        body = self.position_encoder.z_encoder(enc_in)
+        mean = self.position_encoder.mean_encoder(body)
+        raw = self.position_chol_head(body)
+        l_diag = nn.functional.softplus(raw[:, :2]) + self.dist_eps
+        scale_tril = torch.zeros(enc_in.shape[0], 2, 2, device=enc_in.device)
+        scale_tril[:, 0, 0] = l_diag[:, 0]
+        scale_tril[:, 1, 1] = l_diag[:, 1]
+        scale_tril[:, 1, 0] = raw[:, 2]
+        z_dist = MultivariateNormal(mean, scale_tril=scale_tril)
+        return z_dist, z_dist.rsample()
+
+    def position_prior(self):
+        """Build the spatial prior over z on the module's current device."""
+        if self.full_cov:
+            cov = torch.diag(self.position_span**2)
+            return MultivariateNormal(self.position_center, covariance_matrix=cov)
+        return Normal(self.position_center, self.position_span)
 
     def _get_generative_input(self, tensors, inference_outputs):
         """Prepare inputs for the generative model from inference outputs.
@@ -571,7 +656,8 @@ class DiffusionModuleVB(BaseModuleClass):
 
         scale = torch.sum(x, dim=1, keepdim=True)
         lambda_noise = self.normalized_noise_dist
-        precomputed_distances = self.precomputed_distances if self.grid_approximation else None
+        use_grid = self.grid_approximation and self.position_inference == "grid"
+        precomputed_distances = self.precomputed_distances if use_grid else None
 
         return {
             "z": z,
@@ -628,13 +714,20 @@ class DiffusionModuleVB(BaseModuleClass):
             precomputed_distances=precomputed_distances,
         )
 
-        if self.grid_approximation:
+        if self.grid_approximation and self.position_inference == "grid":
+            # Grid marginalisation: broadcast a (n_grid, n_tags) signal over the batch.
             scale = scale.unsqueeze(1)
             noise_epsilon = noise_epsilon.unsqueeze(1).unsqueeze(2)
             lambda_signal = lambda_signal.unsqueeze(0)
             lambda_signal = lambda_signal.to(noise_epsilon.device)
             lambda_noise = lambda_noise.unsqueeze(0).unsqueeze(1)
             lambda_noise = lambda_noise.to(noise_epsilon.device)
+        elif self.position_inference == "encoder":
+            # Per-cell positions: z is (batch, 2) -> lambda_signal is (batch, n_tags).
+            noise_epsilon = noise_epsilon.unsqueeze(1)
+            lambda_noise = lambda_noise.unsqueeze(0).to(noise_epsilon.device)
+            lambda_signal = lambda_signal.to(noise_epsilon.device)
+        # else: legacy per-cell path (e.g. make_test_data) relies on plain broadcasting.
 
         lambda_combined = lambda_signal * (1 - noise_epsilon) + lambda_noise * noise_epsilon
 
@@ -642,6 +735,12 @@ class DiffusionModuleVB(BaseModuleClass):
         # The diffusion kernel magnitude is not constrained to sum to 1 — it encodes
         # the absolute emission rate, which depends on position and diffusion constant.
         lambda_scaled = lambda_combined / lambda_combined.sum(axis=-1, keepdims=True) * scale
+
+        # Floor the rate: with amortised per-cell positions an early z can predict a
+        # near-zero rate for an observed tag, whose Poisson gradient (obs / rate) would
+        # explode. clamp_min caps this (zero gradient below the floor) without
+        # affecting the grid path, where rates are well away from the floor.
+        lambda_scaled = lambda_scaled.clamp_min(self.dist_eps)
 
         expected_counts_dist = torch.distributions.Poisson(lambda_scaled)
         expected_counts = expected_counts_dist.sample()
@@ -688,6 +787,40 @@ class DiffusionModuleVB(BaseModuleClass):
         expected_counts_dist = generative_outputs["expected_counts_dist"]
         diff_const = inference_outputs["diff_const"]
         noise_epsilon = inference_outputs["noise_epsilon"].cpu()
+
+        if self.position_inference == "encoder":
+            # Per-cell Poisson reconstruction + KL of the position posterior to the
+            # spatial prior + the existing D / epsilon regularisers.
+            recon_per_cell = -expected_counts_dist.log_prob(observed_counts).sum(-1)
+            recon = self.loss_aggregation(recon_per_cell)
+
+            kl_z = kl_divergence(inference_outputs["z_dist"], self.position_prior())
+            if kl_z.dim() > 1:
+                kl_z = kl_z.sum(-1)
+
+            if self.method == "VB":
+                kl_diff = kl_divergence(inference_outputs["diff_dist"], self.prior_diffusion)
+                kl_noise = kl_divergence(
+                    inference_outputs["noise_epsilon_dist"], self.prior_noise
+                )
+                kl_param = self.loss_aggregation(kl_noise) + kl_diff
+            else:
+                kl_param = -(
+                    self.loss_aggregation(self.prior_diffusion.log_prob(diff_const))
+                    + self.loss_aggregation(self.prior_noise.log_prob(noise_epsilon))
+                )
+
+            loss = recon + self.loss_aggregation(kl_z) + kl_param
+            return LossOutput(
+                loss=loss,
+                reconstruction_loss=recon_per_cell,
+                kl_local=kl_z,
+                extra_metrics={
+                    "diff_const": diff_const,
+                    "noise_epsilon": noise_epsilon.mean(),
+                    "kl_z": self.loss_aggregation(kl_z),
+                },
+            )
 
         llik, logpostprob = self.post_prob(observed_counts, expected_counts_dist)
         E_loglik_post_per_cell = self.E_loglik_post(llik, logpostprob)

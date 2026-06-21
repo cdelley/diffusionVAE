@@ -2,8 +2,14 @@ import collections
 from collections.abc import Iterable
 
 import torch
-from scvi.nn import one_hot
 from torch import nn
+
+
+def one_hot(index: torch.Tensor, n_cat: int) -> torch.Tensor:
+    """One-hot encode an index tensor (scvi.nn.one_hot was removed in scvi>=1.3)."""
+    onehot = torch.zeros(index.size(0), n_cat, device=index.device)
+    onehot.scatter_(1, index.type(torch.long), 1)
+    return onehot.type(torch.float32)
 
 
 class flexFCLayers(nn.Module):
