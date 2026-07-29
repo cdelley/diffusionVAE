@@ -22,6 +22,7 @@ from ._pretrain import (
     encoder_input,
     grid_distillation_targets,
     make_default_samplers,
+    refine_positions_gaussian,
     simulate_position_batch,
 )
 from ._pretrain import as_mvn as _as_mvn
@@ -160,6 +161,8 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         set_diff_const: float | None = None,
         set_noise_epsilon: float | None = None,
         logpostprob_output: bool = False,
+        refine: Literal["gaussian"] | None = None,
+        refine_depth: int = 6,
     ) -> dict:
         """
         Computes the latent representation of cells.
@@ -187,6 +190,14 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             if the logpostprob distribution over the array should be returned for each cell.
             Defaults to False
             as this array is n-grid-points * n-cells and can get large.
+        refine : Optional[Literal["gaussian"]]
+            If ``"gaussian"``, additionally fit a local 2D Gaussian to each cell's
+            posterior peak (a Laplace approximation) for a sub-grid "super-resolution"
+            position and curvature-based uncertainty. Lets a coarse grid recover fine
+            positions. Grid mode only.
+        refine_depth : int, default=6
+            Half-width (in grid points) of the Gaussian fit window; auto-clamped to
+            the grid size.
 
         Returns
         -------
@@ -198,6 +209,10 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             latents['xy_mle']               The xy MLE position estimate
             Optionl: latents['logpostprob'] The log posterior probability distribution for
                 each cell across all xy
+            If refine=="gaussian":
+            latents['xy_refine']            Sub-grid Gaussian-peak position estimate
+            latents['xy_refine_err']        Its positional uncertainty (NaN if fit failed)
+            latents['xy_refine_res']        Fit residual (inf if fit failed)
         """
         self._check_if_trained(warn=True)
 
@@ -220,6 +235,9 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             'diffusion_dist_params': [],
             'noise_dist_params': [],
             'logpostprob': [],
+            'xy_refine': [],
+            'xy_refine_err': [],
+            'xy_refine_res': [],
         }
         for tensors in dataloader:
             inference_inputs = self.module._get_inference_input(tensors)
@@ -267,6 +285,18 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             x_map, y_map, xy_err = self.module.position_and_variance(logpostprob, xy)
             x_mle, y_mle = self.module.MLE_position_estimate(logpostprob, xy)
 
+            if refine == "gaussian":
+                # sub-grid MAP + uncertainty via local 2D-Gaussian (Laplace) peak fit
+                rx, rerr, rres = refine_positions_gaussian(
+                    logpostprob.cpu().numpy(),
+                    self.module.x_test.cpu().numpy(),
+                    self.module.y_test.cpu().numpy(),
+                    depth=refine_depth,
+                )
+                latents['xy_refine'].append(rx)
+                latents['xy_refine_err'].append(rerr)
+                latents['xy_refine_res'].append(rres)
+
             if not give_mean and self.method == "VB":
                 out_diff_const = diff_const
                 out_noise_epsilon = noise_epsilon
@@ -292,6 +322,10 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         latents['xy_mle'] = np.concatenate(latents['xy_mle'], axis=-1).T
         if logpostprob_output:
             latents['logpostprob'] = np.concatenate(latents['logpostprob'], axis=0)
+        if refine == "gaussian":
+            latents['xy_refine'] = np.concatenate(latents['xy_refine'], axis=0)
+            latents['xy_refine_err'] = np.concatenate(latents['xy_refine_err'], axis=0)
+            latents['xy_refine_res'] = np.concatenate(latents['xy_refine_res'], axis=0)
         if self.method == "VB":
             latents['diffusion_dist_params'] = np.array(
                 latents['diffusion_dist_params']
@@ -346,6 +380,10 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         D_range: tuple[float, float] | None = None,
         epsilon_range: tuple[float, float] | None = None,
         libsize_range: tuple[float, float] | None = None,
+        teacher_batch_size: int | None = None,
+        distill_indices: "Sequence[int] | None" = None,
+        distill_method: Literal["moments", "gaussian_fit"] = "moments",
+        distill_mean_weight: float = 1.0,
         device: str | None = None,
         log_every: int = 100,
     ) -> dict:
@@ -369,6 +407,20 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             Optional L1 stabiliser on the predicted mean for the synthetic term.
         D_range, epsilon_range, libsize_range
             Override the augmentation samplers (else priors / empirical depth).
+        teacher_batch_size
+            Minibatch size for the teacher's grid inference when distilling. Lower
+            it to bound VRAM on fine grids (grid memory is batch x n_grid x n_tags).
+        distill_indices
+            Optional subset of cells to compute the distillation targets on (bounds
+            memory on large datasets with fine grids). The encoder still generalises
+            to all cells at inference.
+        distill_method
+            How to reduce the teacher's grid posterior to a Gaussian target:
+            ``"moments"`` (posterior mean+covariance, robust) or ``"gaussian_fit"``
+            (local 2D-Gaussian fit to the peak = Laplace/MAP, sub-grid super-resolution).
+        distill_mean_weight
+            Weight of the direct mean-MSE term added to the distillation KL. Keeps
+            fringe means unbiased (KL alone shrinks them toward centre). 0 disables.
 
         Returns
         -------
@@ -401,7 +453,10 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
 
         d_counts = d_mean = d_cov = d_D = None
         if signal in ("distill", "both"):
-            targets = grid_distillation_targets(teacher_model)
+            targets = grid_distillation_targets(
+                teacher_model, indices=distill_indices, method=distill_method,
+                batch_size=teacher_batch_size,
+            )
             ok = torch.tensor(np.isfinite(targets["fit_residual"]))
             d_counts = targets["counts"][ok].to(device)
             d_mean = targets["mean_xy"][ok].to(device)
@@ -440,11 +495,14 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
                 )
                 student = _as_mvn(z_dist)
                 teacher = MultivariateNormal(d_mean[idx], covariance_matrix=d_cov[idx])
-                total = total + kl_divergence(teacher, student).mean()
+                # KL alone weights the mean error by the inverse student covariance,
+                # so uncertain (fringe) cells are under-fit and drift toward centre.
+                # Add a direct mean-MSE term to keep the means unbiased while the KL
+                # still calibrates the covariance.
+                mean_mse = ((student.mean - d_mean[idx]) ** 2).sum(-1).mean()
+                total = total + kl_divergence(teacher, student).mean() + distill_mean_weight * mean_mse
                 if rmse is None:
-                    rmse = (
-                        ((student.mean - d_mean[idx]) ** 2).sum(-1).sqrt().mean().item()
-                    )
+                    rmse = mean_mse.sqrt().item()
 
             total.backward()
             optimizer.step()

@@ -60,12 +60,44 @@ xy_err  = latents["xy_err"]   # (n_cells,)    positional uncertainty
 xy_simple = model.get_simple_position_estimate()
 ```
 
+## Amortised position encoder (experimental)
+
+In addition to the default grid marginalisation (`position_inference="grid"`), cell positions can
+be inferred by an amortised neural-network encoder (`position_inference="encoder"`) — a single
+fast forward pass per cell instead of a `batch × n_grid × n_tags` likelihood evaluation. Direct
+ELBO training of the encoder is unstable (rugged posterior), so it is **supervised-pretrained**
+first and then optionally ELBO-fine-tuned:
+
+```python
+DiffusionVI.setup_anndata(adata, batch_key="batch")
+
+# Train a grid teacher (the gold-standard, used to distill into the encoder)
+grid = DiffusionVI(adata, enc["numerical_encoding"], enc["encoding_x_position"],
+                   enc["encoding_y_position"], method="MLE")
+grid.train(max_epochs=200, gradient_clip_val=1.0)
+
+# Encoder model: pretrain on synthetic data, then sharpen by distilling the grid posterior
+enc_model = DiffusionVI(adata, enc["numerical_encoding"], enc["encoding_x_position"],
+                        enc["encoding_y_position"], method="MLE",
+                        position_inference="encoder", layer_dims=[256, 64])
+enc_model.pretrain_encoder(signal="synthetic", epsilon_range=(0.0, 0.05))   # match data noise
+enc_model.pretrain_encoder(signal="distill", teacher_model=grid)            # de-noised targets
+xy = enc_model.get_latent_representation()["xy_map"]
+```
+
+`pretrain_encoder(signal=...)` supports `"synthetic"`, `"distill"`, and `"both"`. The **sequential**
+synthetic→distill recipe above is the most accurate, approaching the grid edge-to-centre. See
+[`examples/encoder_pretraining_notes.md`](examples/encoder_pretraining_notes.md) for the rationale and
+findings, and [`examples/encoder_pretraining_ablation.py`](examples/encoder_pretraining_ablation.py)
+for a runnable benchmark.
+
 ## Package structure
 
 ```
 src/diffusionVAE/
-├── _model.py            # DiffusionVI — scvi-tools model class
+├── _model.py            # DiffusionVI — scvi-tools model class (+ pretrain_encoder)
 ├── _module.py           # DiffusionModuleVB, DiffusionDecoder, Encoder, NoiseModel
+├── _pretrain.py         # encoder pretraining: simulator + grid-distillation targets
 ├── _base_components.py  # flexFCLayers — variable-width fully-connected layers
 ├── _utils.py            # encoding_converters — spatial encoding file I/O
 └── _test.py             # make_test_data — synthetic data generator
