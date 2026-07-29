@@ -4,6 +4,7 @@ from ._module import DiffusionDecoder, DiffusionModuleVB
 from ._pretrain import (
     fit_posterior_gaussian,
     grid_distillation_targets,
+    refine_positions_gaussian,
     simulate_position_batch,
 )
 from ._test import make_test_data
@@ -19,4 +20,5 @@ __all__ = [
     "simulate_position_batch",
     "grid_distillation_targets",
     "fit_posterior_gaussian",
+    "refine_positions_gaussian",
 ]

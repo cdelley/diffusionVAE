@@ -167,8 +167,51 @@ def fit_posterior_gaussian(logpostprob, x_test, y_test, nx, ny, depth=6):
     return np.array([mean_x, mean_y]), cov, residual
 
 
+def refine_positions_gaussian(logpostprob, x_test, y_test, depth=6):
+    """Sub-grid (super-resolution) position + uncertainty by Laplace/Gaussian peak fit.
+
+    Fits a local 2D Gaussian to each cell's grid log-posterior peak (see
+    :func:`fit_posterior_gaussian`) and returns the fitted peak (a sub-grid MAP),
+    the positional uncertainty (root-trace of the fitted covariance), and the fit
+    residual. Cells whose fit fails (border peak / non-convergent) fall back to the
+    grid argmax with a NaN uncertainty, flagging them via a non-finite residual.
+
+    Parameters
+    ----------
+    logpostprob
+        Per-cell grid log-posterior, shape ``(n_cells, n_grid)``.
+    x_test, y_test
+        Flat grid coordinates (``module.x_test`` / ``module.y_test``).
+    depth
+        Half-width of the fit window; auto-clamped to fit the grid.
+
+    Returns
+    -------
+    xy : ndarray ``(n_cells, 2)`` — fitted peak positions.
+    err : ndarray ``(n_cells,)`` — positional uncertainty (NaN where the fit failed).
+    residual : ndarray ``(n_cells,)`` — fit residual (inf where the fit failed).
+    """
+    logpostprob = np.asarray(logpostprob)
+    x_test = np.asarray(x_test)
+    y_test = np.asarray(y_test)
+    nx = len(np.unique(x_test))
+    ny = len(np.unique(y_test))
+    depth = max(2, min(depth, (min(nx, ny) - 1) // 2))
+
+    n = logpostprob.shape[0]
+    xy = np.empty((n, 2))
+    err = np.empty(n)
+    residual = np.empty(n)
+    for i, row in enumerate(logpostprob):
+        m, cov, r = fit_posterior_gaussian(row, x_test, y_test, nx, ny, depth=depth)
+        xy[i] = m
+        err[i] = np.sqrt(np.trace(cov)) if np.isfinite(cov).all() else np.nan
+        residual[i] = r
+    return xy, err, residual
+
+
 def grid_distillation_targets(
-    model, adata=None, indices=None, method="moments", depth=6
+    model, adata=None, indices=None, method="moments", depth=6, batch_size=None
 ) -> dict:
     """Turn a trained grid model's posterior into per-cell Gaussian targets.
 
@@ -197,7 +240,7 @@ def grid_distillation_targets(
 
     adata = model._validate_anndata(adata)
     latents = model.get_latent_representation(
-        adata=adata, indices=indices, logpostprob_output=True
+        adata=adata, indices=indices, logpostprob_output=True, batch_size=batch_size
     )
     logpostprob = latents["logpostprob"]  # (N, n_grid)
     diff_const = float(np.ravel(latents["diffusion_constant"])[0])

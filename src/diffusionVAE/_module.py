@@ -164,8 +164,11 @@ class DiffusionDecoder(nn.Module):
     ):
         super().__init__()
 
-        self.encoding_x = encoding_x.clone().detach()
-        self.encoding_y = encoding_y.clone().detach()
+        # Buffers so the spot geometry follows the module across devices. This
+        # matters in encoder mode, where rel_distances(z) is computed on the fly
+        # (grid mode uses precomputed_distances instead and never hits this).
+        self.register_buffer("encoding_x", encoding_x.clone().detach().float())
+        self.register_buffer("encoding_y", encoding_y.clone().detach().float())
 
         # Map each tag label to the list of spot indices that carry it.
         self.encoding_map = dict.fromkeys(np.sort(np.ravel(encodings)))
@@ -509,6 +512,11 @@ class DiffusionModuleVB(BaseModuleClass):
             ).clamp_min(dist_eps)
             self.register_buffer("position_center", center)
             self.register_buffer("position_span", span)
+            # Half-span: the encoder predicts in a normalised O(1) space and is
+            # affine-mapped to physical coordinates (z = center + z_norm * scale).
+            # Without this the raw targets span the whole array (e.g. +/-64), and
+            # the Gaussian-NLL just inflates variance instead of fitting the mean.
+            self.register_buffer("position_scale", span / 2)
 
     def _get_inference_input(self, tensors):
         """Extract inference inputs from the minibatch tensor dictionary.
@@ -606,22 +614,28 @@ class DiffusionModuleVB(BaseModuleClass):
     def _encode_position(self, enc_in):
         """Encode counts (optionally with log D) to a 2D position distribution.
 
-        Returns ``(z_dist, z)`` where ``z_dist`` is a diagonal :class:`Normal`
-        (default) or a full-covariance :class:`MultivariateNormal` when
-        ``full_cov=True``, and ``z`` is a reparameterised sample of shape
-        ``(batch_size, 2)``.
+        The encoder predicts in a normalised O(1) space; the returned ``z_dist``
+        is affine-mapped to physical coordinates (``center + z_norm * scale``) so
+        it is well-conditioned regardless of the array size. ``z_dist`` is a
+        diagonal :class:`Normal` (default) or a full-covariance
+        :class:`MultivariateNormal` when ``full_cov=True``; ``z`` is a
+        reparameterised physical-space sample of shape ``(batch_size, 2)``.
         """
+        center, scale = self.position_center, self.position_scale
         if not self.full_cov:
-            return self.position_encoder(enc_in)
+            dist_norm, _ = self.position_encoder(enc_in)
+            z_dist = Normal(center + dist_norm.mean * scale, dist_norm.stddev * scale)
+            return z_dist, z_dist.rsample()
 
         body = self.position_encoder.z_encoder(enc_in)
-        mean = self.position_encoder.mean_encoder(body)
+        mean = center + self.position_encoder.mean_encoder(body) * scale
         raw = self.position_chol_head(body)
         l_diag = nn.functional.softplus(raw[:, :2]) + self.dist_eps
         scale_tril = torch.zeros(enc_in.shape[0], 2, 2, device=enc_in.device)
         scale_tril[:, 0, 0] = l_diag[:, 0]
         scale_tril[:, 1, 1] = l_diag[:, 1]
         scale_tril[:, 1, 0] = raw[:, 2]
+        scale_tril = scale_tril * scale.view(1, 2, 1)  # rows scaled per axis
         z_dist = MultivariateNormal(mean, scale_tril=scale_tril)
         return z_dist, z_dist.rsample()
 
