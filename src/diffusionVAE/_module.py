@@ -969,6 +969,115 @@ class DiffusionModuleVB(BaseModuleClass):
         mle_pos_y = xy_coords[logpostprob.argmax(axis=-1), 1]
         return mle_pos_x, mle_pos_y
 
+    @torch.inference_mode()
+    def local_grid_refine(
+        self,
+        init_xy,
+        observed_counts,
+        diff_const,
+        noise_epsilon,
+        scale,
+        lambda_noise,
+        window=2.0,
+        res=27,
+        window_units="coarse",
+    ):
+        """Coarse-to-fine refinement: evaluate the exact posterior on a per-cell fine grid.
+
+        Around each cell's initial (coarse) position estimate, build a small
+        ``res x res`` grid of half-width ``window`` and evaluate the exact diffusion
+        + noise Poisson log-posterior on it. Returns the local posterior mean (a
+        sub-grid position, no Gaussian-shape assumption), its uncertainty, and the
+        boundary posterior mass (an "enlarge the window" flag). Cost is
+        ``batch x res^2 x n_spots`` per batch, independent of the effective resolution.
+
+        Parameters
+        ----------
+        init_xy
+            Initial per-cell positions, shape ``(batch, 2)`` (e.g. the coarse MLE).
+        observed_counts
+            Observed tag counts, shape ``(batch, n_tags)``.
+        diff_const, noise_epsilon, scale, lambda_noise
+            Same quantities used by :meth:`generative` (diffusion constant, per-cell
+            noise fraction ``(batch,)``, library size ``(batch, 1)``, background
+            profile ``(n_tags,)``).
+        window
+            Half-width of the local window.
+        res
+            Number of local grid points per axis.
+        window_units
+            ``"coarse"`` (default): ``window`` is in coarse-grid spacings, so the
+            window auto-scales to contain the peak given the coarse init error, but
+            its physical size (and hence the estimate) depends on the base grid.
+            ``"physical"``: ``window`` is in absolute coordinate units (e.g. spot
+            pitches), so the refinement is resolution-consistent across base grids;
+            ensure it is >= the coarse spacing or the peak may fall outside (watch
+            ``edge_mass``).
+
+        Returns
+        -------
+        xy : ``(batch, 2)`` local posterior-mean position.
+        err : ``(batch,)`` positional uncertainty (root-sum of local variances).
+        edge_mass : ``(batch,)`` posterior mass on the window boundary (high => the
+            window is too small / the initial estimate was off).
+        """
+        device = observed_counts.device
+        b = observed_counts.shape[0]
+        init_xy = init_xy.to(device)
+        ex = self.diffusion_decoder.encoding_x.to(device)
+        ey = self.diffusion_decoder.encoding_y.to(device)
+
+        # coarse-grid spacing (per axis) that `window` is expressed in
+        x_test, y_test = self.x_test, self.y_test
+        nx = len(torch.unique(x_test))
+        ny = len(torch.unique(y_test))
+        dx = (x_test.max() - x_test.min()) / max(nx - 1, 1)
+        dy = (y_test.max() - y_test.min()) / max(ny - 1, 1)
+
+        if window_units == "physical":
+            hw_x = hw_y = float(window)
+        elif window_units == "coarse":
+            hw_x, hw_y = window * dx.to(device), window * dy.to(device)
+        else:
+            raise ValueError(f"window_units must be 'coarse' or 'physical', got {window_units!r}")
+
+        offs = torch.linspace(-1.0, 1.0, res, device=device)
+        lx = init_xy[:, 0:1] + offs[None, :] * hw_x   # (b, res)
+        ly = init_xy[:, 1:2] + offs[None, :] * hw_y   # (b, res)
+        gx = lx[:, :, None].expand(b, res, res)
+        gy = ly[:, None, :].expand(b, res, res)
+        local = torch.stack([gx.reshape(b, -1), gy.reshape(b, -1)], dim=-1)  # (b, L, 2)
+
+        dist = (local[:, :, 0:1] - ex[None, None, :]) ** 2 + (
+            local[:, :, 1:2] - ey[None, None, :]
+        ) ** 2  # (b, L, n_spots)
+        norm = 1 / (2 * torch.pi * diff_const)
+        kernel = norm * torch.exp(-dist / (2 * diff_const)) + 1e-12
+
+        n_labels = self.diffusion_decoder.n_labels
+        rate = torch.zeros(b, local.shape[1], n_labels, device=device)
+        for label, spots in self.diffusion_decoder.encoding_map.items():
+            rate[:, :, label] = kernel[:, :, spots].sum(-1)
+
+        eps = noise_epsilon.to(device).reshape(b, 1, 1)
+        ln = lambda_noise.to(device).reshape(1, 1, -1)
+        combined = rate * (1 - eps) + ln * eps
+        scaled = combined / combined.sum(-1, keepdim=True) * scale.to(device).reshape(b, 1, 1)
+        scaled = scaled.clamp_min(self.dist_eps)
+
+        logpmf = torch.distributions.Poisson(scaled).log_prob(observed_counts[:, None, :])
+        loglik = logpmf.sum(-1)  # (b, L)
+        post = torch.softmax(loglik, dim=-1)  # normalised local posterior
+
+        mean = (post[:, :, None] * local).sum(1)  # (b, 2)
+        var = (post[:, :, None] * (local - mean[:, None, :]) ** 2).sum(1)
+        err = var.sum(-1).sqrt()
+
+        ring = torch.zeros(res, res, dtype=torch.bool, device=device)
+        ring[0, :] = ring[-1, :] = ring[:, 0] = ring[:, -1] = True
+        edge_mass = post.reshape(b, res, res)[:, ring].sum(-1)
+        return mean, err, edge_mass
+
     def E_loglik_post(self, loglik, logpostprob):
         r"""Compute the posterior-weighted expected log-likelihood per cell.
 

@@ -161,8 +161,11 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         set_diff_const: float | None = None,
         set_noise_epsilon: float | None = None,
         logpostprob_output: bool = False,
-        refine: Literal["gaussian"] | None = None,
+        refine: Literal["gaussian", "local_grid"] | None = None,
         refine_depth: int = 6,
+        refine_window: float = 2.0,
+        refine_res: int = 27,
+        refine_window_units: Literal["coarse", "physical"] = "coarse",
     ) -> dict:
         """
         Computes the latent representation of cells.
@@ -190,14 +193,23 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             if the logpostprob distribution over the array should be returned for each cell.
             Defaults to False
             as this array is n-grid-points * n-cells and can get large.
-        refine : Optional[Literal["gaussian"]]
-            If ``"gaussian"``, additionally fit a local 2D Gaussian to each cell's
-            posterior peak (a Laplace approximation) for a sub-grid "super-resolution"
-            position and curvature-based uncertainty. Lets a coarse grid recover fine
-            positions. Grid mode only.
+        refine : Optional[Literal["gaussian", "local_grid"]]
+            Sub-grid "super-resolution" refinement of the coarse position (grid mode only):
+            ``"gaussian"`` fits a local 2D Gaussian to the posterior peak (Laplace; cheap
+            but assumes a locally Gaussian peak). ``"local_grid"`` re-evaluates the *exact*
+            diffusion+noise posterior on a fine per-cell grid around the coarse estimate
+            (no shape assumption; cost ``batch x refine_res^2 x n_spots`` per batch,
+            independent of the effective resolution).
         refine_depth : int, default=6
-            Half-width (in grid points) of the Gaussian fit window; auto-clamped to
-            the grid size.
+            (gaussian) Half-width in grid points of the fit window; auto-clamped.
+        refine_window : float, default=2.0
+            (local_grid) Half-width of the local window (units set by refine_window_units).
+        refine_res : int, default=27
+            (local_grid) Local grid points per axis.
+        refine_window_units : Literal["coarse", "physical"], default="coarse"
+            (local_grid) ``"coarse"`` measures refine_window in coarse-grid spacings
+            (auto-scales to contain the peak); ``"physical"`` uses absolute coordinate
+            units (e.g. spot pitches) for resolution-consistent refinement.
 
         Returns
         -------
@@ -215,6 +227,9 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             latents['xy_refine_res']        Fit residual (inf if fit failed)
         """
         self._check_if_trained(warn=True)
+        # Deterministic inference: disable dropout / use running BN stats regardless
+        # of the module's current train/eval state (e.g. a freshly rebuilt model).
+        self.module.eval()
 
         adata = self._validate_anndata(adata)
         dataloader = self._make_data_loader(
@@ -296,6 +311,17 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
                 latents['xy_refine'].append(rx)
                 latents['xy_refine_err'].append(rerr)
                 latents['xy_refine_res'].append(rres)
+            elif refine == "local_grid":
+                # coarse-to-fine: exact posterior on a per-cell fine local grid
+                init_xy = torch.stack([x_mle, y_mle], dim=1)
+                rxy, rerr, redge = self.module.local_grid_refine(
+                    init_xy, observed_counts, mean_diff_const, mean_noise_epsilon,
+                    scale, noise_dist, window=refine_window, res=refine_res,
+                    window_units=refine_window_units,
+                )
+                latents['xy_refine'].append(rxy.cpu().numpy())
+                latents['xy_refine_err'].append(rerr.cpu().numpy())
+                latents['xy_refine_res'].append(redge.cpu().numpy())
 
             if not give_mean and self.method == "VB":
                 out_diff_const = diff_const
@@ -322,7 +348,7 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         latents['xy_mle'] = np.concatenate(latents['xy_mle'], axis=-1).T
         if logpostprob_output:
             latents['logpostprob'] = np.concatenate(latents['logpostprob'], axis=0)
-        if refine == "gaussian":
+        if refine in ("gaussian", "local_grid"):
             latents['xy_refine'] = np.concatenate(latents['xy_refine'], axis=0)
             latents['xy_refine_err'] = np.concatenate(latents['xy_refine_err'], axis=0)
             latents['xy_refine_res'] = np.concatenate(latents['xy_refine_res'], axis=0)
