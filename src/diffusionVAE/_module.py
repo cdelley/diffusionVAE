@@ -1088,7 +1088,13 @@ class DiffusionModuleVB(BaseModuleClass):
 
         logpmf = torch.distributions.Poisson(scaled).log_prob(observed_counts[:, None, :])
         loglik = logpmf.sum(-1)  # (b, L)
-        post = torch.softmax(loglik, dim=-1)  # normalised local posterior
+        # Numerically-stable local posterior. NB: torch.softmax mis-normalises these
+        # large-magnitude Poisson log-likelihoods on CUDA (row sums != 1, so the
+        # weighted mean below stops being a convex combination and escapes the
+        # window); normalise explicitly instead.
+        loglik = loglik - loglik.max(dim=-1, keepdim=True).values
+        post = torch.exp(loglik)
+        post = post / post.sum(dim=-1, keepdim=True)
 
         mean = (post[:, :, None] * local).sum(1)  # (b, 2)
         var = (post[:, :, None] * (local - mean[:, None, :]) ** 2).sum(1)
