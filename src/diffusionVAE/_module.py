@@ -164,11 +164,17 @@ class DiffusionDecoder(nn.Module):
     ):
         super().__init__()
 
-        # Buffers so the spot geometry follows the module across devices. This
-        # matters in encoder mode, where rel_distances(z) is computed on the fly
-        # (grid mode uses precomputed_distances instead and never hits this).
-        self.register_buffer("encoding_x", encoding_x.clone().detach().float())
-        self.register_buffer("encoding_y", encoding_y.clone().detach().float())
+        # Buffers so the spot geometry follows the module across devices (needed in
+        # encoder mode / local_grid refine, which compute distances on the fly).
+        # persistent=False: they are rebuilt from `encodings` in __init__, so they
+        # are kept OUT of the state_dict -- otherwise adding them broke loading of
+        # models saved before this change (missing keys) and vice versa.
+        self.register_buffer(
+            "encoding_x", encoding_x.clone().detach().float(), persistent=False
+        )
+        self.register_buffer(
+            "encoding_y", encoding_y.clone().detach().float(), persistent=False
+        )
 
         # Map each tag label to the list of spot indices that carry it.
         self.encoding_map = dict.fromkeys(np.sort(np.ravel(encodings)))
@@ -517,6 +523,21 @@ class DiffusionModuleVB(BaseModuleClass):
             # Without this the raw targets span the whole array (e.g. +/-64), and
             # the Gaussian-NLL just inflates variance instead of fitting the mean.
             self.register_buffer("position_scale", span / 2)
+
+    def load_state_dict(self, state_dict, *args, **kwargs):
+        """Tolerate cross-version checkpoints for the non-persistent geometry buffers.
+
+        ``encoding_x`` / ``encoding_y`` are rebuilt from ``encodings`` in ``__init__``
+        and registered ``persistent=False``, so they are absent from this module's
+        state_dict. Older checkpoints may either lack them (pre-buffer) or include
+        them (brief persistent-buffer era); drop any such incoming keys so both load.
+        """
+        state_dict = {
+            k: v
+            for k, v in state_dict.items()
+            if not (k.endswith("encoding_x") or k.endswith("encoding_y"))
+        }
+        return super().load_state_dict(state_dict, *args, **kwargs)
 
     def _get_inference_input(self, tensors):
         """Extract inference inputs from the minibatch tensor dictionary.
