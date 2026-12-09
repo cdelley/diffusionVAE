@@ -106,4 +106,3 @@ src/diffusionVAE/
 ## License
 
 [MIT](LICENSE)
-test
