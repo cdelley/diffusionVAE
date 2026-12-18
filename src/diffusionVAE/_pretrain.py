@@ -20,7 +20,7 @@ from collections.abc import Callable
 
 import numpy as np
 import torch
-from torch.distributions import MultivariateNormal, Normal
+from torch.distributions import MultivariateNormal
 
 
 def encoder_input(module, counts: torch.Tensor, diff_const) -> torch.Tensor:

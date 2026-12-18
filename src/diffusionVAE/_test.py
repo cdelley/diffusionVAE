@@ -206,10 +206,18 @@ class make_test_data(DiffusionDecoder):
         # generate some target shape
         # Generate interdigitating demi-circles
         angle_range = np.linspace(0, np.pi, num_points)
-        crescent1_x = radius * np.cos(angle_range) + np.random.normal(crescent1_center[0], 2, num_points)
-        crescent1_y = radius * np.sin(angle_range) + np.random.normal(crescent1_center[1], 2, num_points)
-        crescent2_x = -radius * np.cos(angle_range) + np.random.normal(crescent2_center[0], 2, num_points)
-        crescent2_y = -radius * np.sin(angle_range) + np.random.normal(crescent2_center[1], 2, num_points)
+        crescent1_x = radius * np.cos(angle_range) + np.random.normal(
+            crescent1_center[0], 2, num_points
+        )
+        crescent1_y = radius * np.sin(angle_range) + np.random.normal(
+            crescent1_center[1], 2, num_points
+        )
+        crescent2_x = -radius * np.cos(angle_range) + np.random.normal(
+            crescent2_center[0], 2, num_points
+        )
+        crescent2_y = -radius * np.sin(angle_range) + np.random.normal(
+            crescent2_center[1], 2, num_points
+        )
 
         # Generate circles within each other
         angle_range_circle1 = np.linspace(0, 2 * np.pi, num_points_circle1)

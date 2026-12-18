@@ -26,12 +26,17 @@ class encoding_converters:
         """
         Reads a Scienion print file (CSV/TSV) and extracts spatial encoding.
 
-        Processes files to extract and reformat spatial encoding data, handling
-        Scienion print files' specific formats.
+        The file has no header. Each field describes one spot as
+        ``"<row>/<column> <tag1>,<tag2>"``, e.g. ``"2/50 1A2,1H7"``. The row becomes the
+        y position and the column the x position; both are centred on their mean.
+        In a ``.csv`` file every field must be double-quoted (the tag pair contains a
+        comma); in a ``.tsv`` file fields are tab-separated and unquoted. Tags are
+        numbered in natural sort order (1A1, 1A2, ..., 1A10), and the columns of the
+        count matrix must follow the same order.
 
         Args:
             path (str):
-                File path to the Scienion print file, CSV or TSV.
+                File path to the Scienion print file, as a string ending in .csv or .tsv.
             scale (int):
                 distance between adjacent spatial grid points in the same units as
                 diffusion constant. For the default diffusion prior this should be around 1

@@ -1,4 +1,4 @@
-"""Ablation: amortised position encoder vs the brute-force grid.
+r"""Ablation: amortised position encoder vs the brute-force grid.
 
 Compares, on a synthetic slide where the ground-truth cell positions are known
 and lie within the array, the position error of:
@@ -22,8 +22,8 @@ Run (CPU is fine)::
 
     python examples/encoder_pretraining_ablation.py            # quick
     # realistic 192-tag / 64x64 array, one grid point per spot:
-    python examples/encoder_pretraining_ablation.py \\
-        --n-labels 192 --max-spots 64 --oversampling 1 \\
+    python examples/encoder_pretraining_ablation.py \
+        --n-labels 192 --max-spots 64 --oversampling 1 \
         --layer-dims 256,64 --noise-max 0.05 --steps 4000 --finetune 0
 """
 
@@ -34,18 +34,19 @@ import time
 os.environ.setdefault("MPLBACKEND", "Agg")
 # Reduce CUDA fragmentation for the memory-heavy grid (batch x n_grid x n_tags).
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-import matplotlib  # noqa: E402
+import matplotlib
 
 matplotlib.use(os.environ["MPLBACKEND"])
-import matplotlib.pyplot as plt  # noqa: E402
-import numpy as np  # noqa: E402
-import scvi  # noqa: E402
-import torch  # noqa: E402
+import matplotlib.pyplot as plt
+import numpy as np
+import scvi
+import torch
 
-from diffusionVAE import DiffusionVI, grid_distillation_targets, make_test_data  # noqa: E402
+from diffusionVAE import DiffusionVI, grid_distillation_targets, make_test_data
 
 
 def rmse(a, b):
+    """Return the mean Euclidean distance between two sets of positions."""
     return float(np.sqrt(((np.asarray(a) - np.asarray(b)) ** 2).sum(1)).mean())
 
 
@@ -84,6 +85,7 @@ def fit_encoder(adata, t, *, signal, teacher=None, steps, finetune, seed,
 
 
 def main():
+    """Run the ablation from the command line."""
     p = argparse.ArgumentParser()
     p.add_argument("--cells", type=int, default=1200)
     p.add_argument("--n-labels", type=int, default=96)
@@ -141,13 +143,13 @@ def main():
     grid_secs = time.time() - tg0
     grid_xy = grid.get_latent_representation(batch_size=grid_bs)["xy_map"]
     preds["grid"] = grid_xy
-    results["grid"] = dict(rmse_gt=rmse(grid_xy, gt), rmse_grid=0.0, secs=grid_secs)
+    results["grid"] = {"rmse_gt": rmse(grid_xy, gt), "rmse_grid": 0.0, "secs": grid_secs}
 
     simple = grid.get_simple_position_estimate()
     ok = ~np.isnan(simple[:, 0])
     preds["simple"] = simple
-    results["simple"] = dict(rmse_gt=rmse(simple[ok], gt[ok]),
-                             rmse_grid=rmse(simple[ok], grid_xy[ok]), secs=0.0)
+    results["simple"] = {"rmse_gt": rmse(simple[ok], gt[ok]),
+                         "rmse_grid": rmse(simple[ok], grid_xy[ok]), "secs": 0.0}
 
     # teacher diagnostics: posterior spread (moments) + multimodality (gaussian_fit)
     spread = grid_distillation_targets(grid, method="moments", batch_size=grid_bs)["fit_residual"]
@@ -164,13 +166,13 @@ def main():
     # Match the augmentation to the test data: noise fraction up to --noise-max
     # (the default Beta(1,1) prior would train on up to 100% noise, far noisier
     # than this clean test set, which badly hurts the synthetic encoder).
-    aug = dict(l1_weight=0.5, D_range=(args.diffusion * 0.8, args.diffusion * 1.2),
-               epsilon_range=(0.0, args.noise_max),
-               libsize_range=(args.scale * 0.5, args.scale * 1.5))
+    aug = {"l1_weight": 0.5, "D_range": (args.diffusion * 0.8, args.diffusion * 1.2),
+           "epsilon_range": (0.0, args.noise_max),
+           "libsize_range": (args.scale * 0.5, args.scale * 1.5)}
     variants = [
-        ("no_pretrain", dict(signal=None)),
+        ("no_pretrain", {"signal": None}),
         ("synthetic", dict(signal="synthetic", **aug)),
-        ("distill", dict(signal="distill", teacher=grid, teacher_batch_size=grid_bs)),
+        ("distill", {"signal": "distill", "teacher": grid, "teacher_batch_size": grid_bs}),
         ("both", dict(signal="both", teacher=grid, teacher_batch_size=grid_bs, **aug)),
         ("sequential", dict(signal="sequential", teacher=grid,
                             teacher_batch_size=grid_bs, **aug)),
@@ -180,10 +182,10 @@ def main():
             adata, t, steps=args.steps, finetune=args.finetune, seed=args.seed,
             layer_dims=layer_dims, **kw)
         preds[name] = xy_post
-        results[name] = dict(
-            rmse_gt=rmse(xy_post, gt), rmse_grid=rmse(xy_post, grid_xy), secs=secs,
-            rmse_pre=(rmse(xy_pre, gt) if xy_pre is not None else float("nan")),
-        )
+        results[name] = {
+            "rmse_gt": rmse(xy_post, gt), "rmse_grid": rmse(xy_post, grid_xy), "secs": secs,
+            "rmse_pre": (rmse(xy_pre, gt) if xy_pre is not None else float("nan")),
+        }
         del model
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -211,7 +213,9 @@ def main():
         xy = preds[name]
         ax.scatter(xy[:, 0], xy[:, 1], s=6, c="C3", label="pred")
         ax.set_title(f"{name}\nRMSE(GT)={results[name]['rmse_gt']:.2f}")
-        ax.set_aspect("equal"); ax.set_xticks([]); ax.set_yticks([])
+        ax.set_aspect("equal")
+        ax.set_xticks([])
+        ax.set_yticks([])
         # GT->pred residual lines for a subsample
         sub = np.random.RandomState(0).choice(len(gt), min(40, len(gt)), replace=False)
         for i in sub:
@@ -220,9 +224,10 @@ def main():
     for ax in axes[1, :]:
         ax.remove()
     axbar = fig.add_subplot(gs[1, :])
-    axbar.bar([n for n in order], [results[n]["rmse_gt"] for n in order], color="C3")
+    axbar.bar(list(order), [results[n]["rmse_gt"] for n in order], color="C3")
     axbar.axhline(span / np.sqrt(6), ls="--", c="k", label="random guess")
-    axbar.set_ylabel("RMSE vs ground truth"); axbar.legend()
+    axbar.set_ylabel("RMSE vs ground truth")
+    axbar.legend()
     fig.tight_layout()
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "encoder_ablation.png")
     fig.savefig(out, dpi=120)

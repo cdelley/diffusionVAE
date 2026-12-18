@@ -17,6 +17,7 @@ from scvi.model.base import BaseModelClass, UnsupervisedTrainingMixin, VAEMixin
 from torch.distributions import MultivariateNormal, kl_divergence
 
 from ._module import DiffusionModuleVB, NoiseModel
+from ._pretrain import as_mvn as _as_mvn
 from ._pretrain import (
     bbox_of,
     encoder_input,
@@ -25,7 +26,6 @@ from ._pretrain import (
     refine_positions_gaussian,
     simulate_position_batch,
 )
-from ._pretrain import as_mvn as _as_mvn
 
 
 class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
@@ -216,15 +216,34 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         'latents' Dict containing the posterior parameters:
             latents['diffusion_constant']   The global diffusion constant estimate
             latents['noise_epsilon']        The cell wise noise epsilon estimate
-            latents['xy_map']               The xy MAP position estimate
-            latents['xy_err']               The xy uncertainty in the estimate
-            latents['xy_mle']               The xy MLE position estimate
-            Optionl: latents['logpostprob'] The log posterior probability distribution for
+            latents['xy_map']               Posterior-mean xy position over the grid.
+                Despite the name this is NOT the maximum a posteriori (MAP) estimate.
+            latents['xy_err']               Posterior spread around xy_map in coordinate
+                units: sqrt(Var[x] + Var[y]) under the grid posterior. It is a model-based
+                quantity, not a calibrated error bar or a confidence radius.
+            latents['xy_mle']               Posterior-mode xy position (the most probable
+                grid point). The position prior is uniform over the grid, so this is also
+                the maximum-likelihood grid point given the fitted diffusion constant and
+                noise fraction.
+            Optional: latents['logpostprob'] The log posterior probability distribution for
                 each cell across all xy
             If refine=="gaussian":
             latents['xy_refine']            Sub-grid Gaussian-peak position estimate
             latents['xy_refine_err']        Its positional uncertainty (NaN if fit failed)
             latents['xy_refine_res']        Fit residual (inf if fit failed)
+            If refine=="local_grid":
+            latents['xy_refine']            Posterior mean on a fine grid in a window around
+                the posterior mode (xy_mle)
+            latents['xy_refine_err']        Posterior spread within that window, defined
+                like xy_err
+            latents['xy_refine_res']        Posterior mass on the window boundary (high =>
+                the window is too small)
+
+        Notes
+        -----
+        With ``position_inference="encoder"`` there is no grid posterior: ``xy_map`` and
+        ``xy_mle`` are both the mean of the encoder's Gaussian, ``xy_err`` is the root of
+        its summed variances, and ``refine`` is ignored.
         """
         self._check_if_trained(warn=True)
         # Deterministic inference: disable dropout / use running BN stats regardless
@@ -526,7 +545,11 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
                 # Add a direct mean-MSE term to keep the means unbiased while the KL
                 # still calibrates the covariance.
                 mean_mse = ((student.mean - d_mean[idx]) ** 2).sum(-1).mean()
-                total = total + kl_divergence(teacher, student).mean() + distill_mean_weight * mean_mse
+                total = (
+                    total
+                    + kl_divergence(teacher, student).mean()
+                    + distill_mean_weight * mean_mse
+                )
                 if rmse is None:
                     rmse = mean_mse.sqrt().item()
 
@@ -551,12 +574,12 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         indices: Sequence[int] | None = None,
         batch_size: int | None = None,
     ):
-        """Derive smplisitc position estimate.
+        """Derive a simplistic position estimate.
 
         Provides a simple position estimate by mapping the count vector against the tag encoding
         scheme. Each cell is assigned to the position of the array spot which is encoded by the
         two most abundant tags on the cell. If the pair of two highest tags isn't encoded np.nan
-        is assigned.
+        is assigned. This uses no trained parameters, so it can be called before :meth:`train`.
 
         Parameters
         ----------

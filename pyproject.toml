@@ -28,10 +28,12 @@ dependencies = [
     "scvi-tools>=1.2.0",
     "natsort",
     "matplotlib",
+    # torch 2.16 removes torch.jit.script, which pyro-ppl (via scvi-tools) needs at import
+    "torch<2.16",
 ]
 
 [project.optional-dependencies]
-dev  = ["diffusionVAE[tests]", "pre-commit", "jupyter"]
+dev  = ["diffusionVAE[tests]", "ruff", "pre-commit", "jupyter"]
 tests = ["pytest", "pytest-pretty", "coverage"]
 docs = [
     "sphinx>=4.1",
@@ -59,7 +61,7 @@ omit = ["**/test_*.py"]
 src = ["src"]
 line-length = 99
 indent-width = 4
-target-version = "py312"
+target-version = "py310"
 
 exclude = [
     ".bzr",

@@ -350,8 +350,10 @@ class DiffusionModuleVB(BaseModuleClass):
     - ``"MLE"`` — A single global diffusion constant is optimised directly.
       Per-cell noise fractions are predicted by a neural network.
     - ``"VB"`` — The diffusion constant is treated as a latent variable with
-      a ``LogNormal`` prior; the noise fraction has a ``Beta`` prior.
-      Variational parameters are learned via amortised inference.
+      a ``LogNormal`` variational posterior; the noise fraction has a ``Beta``
+      prior and posterior. Needs a ``prior_diff_const`` with a KL divergence
+      from ``LogNormal`` registered in torch, e.g. another ``LogNormal``; the
+      default ``Gamma`` prior has none and raises ``NotImplementedError``.
 
     Parameters
     ----------
@@ -956,8 +958,8 @@ class DiffusionModuleVB(BaseModuleClass):
         exp_pos_y : torch.Tensor
             Posterior-mean y coordinate per cell, shape ``(batch_size,)``.
         exp_err : torch.Tensor
-            Root-sum-of-squared-variances positional uncertainty per cell,
-            shape ``(batch_size,)``.
+            Posterior spread ``sqrt(Var[x] + Var[y])`` per cell, in coordinate
+            units (not a calibrated error bar), shape ``(batch_size,)``.
         """
         postprob = torch.exp(logpostprob)
         exp_pos_x = torch.sum(xy_coords[:, 0] * postprob, axis=-1, keepdims=True)
@@ -970,7 +972,11 @@ class DiffusionModuleVB(BaseModuleClass):
         return exp_pos_x.ravel(), exp_pos_y.ravel(), exp_err
 
     def MLE_position_estimate(self, logpostprob, xy_coords):
-        """Return the maximum-likelihood position estimate for each cell.
+        """Return the posterior-mode position (most probable grid point) for each cell.
+
+        The position prior is uniform over the grid, so the mode coincides with the
+        maximum-likelihood grid point, given the fitted diffusion constant and noise
+        fraction.
 
         Parameters
         ----------
@@ -982,9 +988,9 @@ class DiffusionModuleVB(BaseModuleClass):
         Returns
         -------
         mle_pos_x : torch.Tensor
-            MLE x coordinate per cell, shape ``(batch_size,)``.
+            Posterior-mode x coordinate per cell, shape ``(batch_size,)``.
         mle_pos_y : torch.Tensor
-            MLE y coordinate per cell, shape ``(batch_size,)``.
+            Posterior-mode y coordinate per cell, shape ``(batch_size,)``.
         """
         mle_pos_x = xy_coords[logpostprob.argmax(axis=-1), 0]
         mle_pos_y = xy_coords[logpostprob.argmax(axis=-1), 1]
