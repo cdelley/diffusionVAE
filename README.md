@@ -139,14 +139,14 @@ By default it compares `xy_refine` with `refine="local_grid"`. Do not use it wit
 
 ## Loading a real array layout
 
-`encoding_converters.from_scienion_print_file` reads a Scienion print file. The file has no header, and each field describes one spot as `<row>/<column> <tag1>,<tag2>`. In a `.csv` file every field must be in double quotes:
+`encoding_converters.from_scienion_print_file` reads a Scienion print file. The file has no header, and each field describes one spot as `<row>/<column> <tag1>,<tag2>`. Fields are either in double quotes, as in this `.csv` example:
 
 ```text
 "1/1 1A1,1A2","1/2 1A2,1A10","1/3 1A1,1A10"
 "2/1 1A10,1B1","2/2 1A1,1B1","2/3 1A2,1B1"
 ```
 
-A `.tsv` file has the same fields separated by tabs, without quotes.
+or separated by tabs, without quotes. The loader raises an error if a field doesn't match this pattern or no spots are found.
 
 ```python
 from diffusionVAE import encoding_converters
@@ -204,7 +204,7 @@ scGPS-seq: preprint in preparation. Until it is available, please cite this repo
 
 ## History
 
-diffusionVAE grew out of an earlier codebase, [Bayesian_spatial](https://github.com/cdelley/Bayesian_spatial), developed over several years alongside the method described in the patent above. This repository is a cleaned rewrite of that code for publication.
+The approach was first prototyped in 2022 with Yves Delley ([Bayesian_spatial](https://github.com/cdelley/Bayesian_spatial)). It was then developed further over several years, including an earlier implementation inside a fork of scvi-tools, before being rewritten as this standalone scvi-tools model.
 
 ## Package structure
 

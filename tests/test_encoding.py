@@ -10,15 +10,23 @@ SPOTS = [
 ]
 
 
-@pytest.fixture(params=["csv", "tsv"])
+def quoted(rows):
+    return [",".join(f'"{spot}"' for spot in row) for row in rows]
+
+
+def tab_separated(rows):
+    return ["\t".join(row) for row in rows]
+
+
+@pytest.fixture(
+    params=[("csv", quoted), ("tsv", tab_separated), ("csv", tab_separated)],
+    ids=["quoted-csv", "tsv", "tab-separated-csv"],
+)
 def print_file(request, tmp_path):
-    if request.param == "csv":
-        lines = [",".join(f'"{spot}"' for spot in row) for row in SPOTS]
-    else:
-        lines = ["\t".join(row) for row in SPOTS]
-    path = tmp_path / f"array.{request.param}"
-    path.write_text("\n".join(lines) + "\n")
-    return str(path)
+    extension, write = request.param
+    path = tmp_path / f"array.{extension}"
+    path.write_text("\n".join(write(SPOTS)) + "\n\n")  # a trailing blank line is fine
+    return path
 
 
 def test_print_file_parsing(print_file):
@@ -30,3 +38,17 @@ def test_print_file_parsing(print_file):
     # "<row>/<column>": the column is x and the row is y, centred and scaled
     np.testing.assert_allclose(enc["encoding_x_position"], [-2, 0, 2, -2, 0, 2])
     np.testing.assert_allclose(enc["encoding_y_position"], [-1, -1, -1, 1, 1, 1])
+
+
+def test_file_without_spots_is_an_error(tmp_path):
+    path = tmp_path / "empty.csv"
+    path.write_text("\n")
+    with pytest.raises(ValueError, match="no spots"):
+        encoding_converters.from_scienion_print_file(path)
+
+
+def test_malformed_spot_is_an_error(tmp_path):
+    path = tmp_path / "bad.tsv"
+    path.write_text("1/1 1A1,1A2\t1/2 1A2\n")
+    with pytest.raises(ValueError, match="line 1"):
+        encoding_converters.from_scienion_print_file(path)
