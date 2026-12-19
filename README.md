@@ -14,7 +14,7 @@ Tags spread from each spot by diffusion (Fick's law), so the expected tag counts
 There are two ways to fit these parameters:
 
 - **`method="MLE"`** (default) optimises a single diffusion constant directly, regularised by its prior.
-- **`method="VB"`** (variational Bayes) fits a `LogNormal` distribution for the diffusion constant and a `Beta` distribution for each noise fraction. It currently fails with the default prior; see [Known limitations](#known-limitations).
+- **`method="VB"`** (variational Bayes) fits a `LogNormal` distribution for the diffusion constant and a `Beta` distribution for each noise fraction.
 
 ## Installation
 
@@ -46,7 +46,7 @@ import scvi
 
 from diffusionVAE import DiffusionVI, make_test_data
 
-scvi.settings.seed = 0  # seeds numpy and torch, for the simulation and the training
+scvi.settings.seed = 0  # seeds the training; make_test_data has its own seed
 
 # Simulate 400 cells on a 16 x 16 array whose spots each carry two of 32 tags.
 # Neighbouring spots are 2 units apart.
@@ -96,17 +96,22 @@ print(f"median position error on {assigned.sum()} of {adata.n_obs} cells (spot s
 for name, xy in estimates.items():
     error = np.linalg.norm(xy - truth, axis=1)
     print(f"  {name:<37}{np.median(error[assigned]):.2f}")
+
+# Precision without knowing the truth: localise two random halves of each cell's counts.
+split = model.get_split_half_error(seed=0)
+print(f"median split-half error (xy_refine): {np.median(split['split_half_error']):.2f}")
 ```
 
 It ends with:
 
 ```text
 median tags per cell: 116
-median position error on 353 of 400 cells (spot spacing is 2):
-  xy_map (posterior mean on the grid)  0.70
-  xy_mle (posterior mode on the grid)  0.73
+median position error on 349 of 400 cells (spot spacing is 2):
+  xy_map (posterior mean on the grid)  0.69
+  xy_mle (posterior mode on the grid)  0.72
   xy_refine (sub-grid refinement)      0.16
-  simple (spot of the two top tags)    0.74
+  simple (spot of the two top tags)    0.73
+median split-half error (xy_refine): 0.14
 ```
 
 `xy_map` and `xy_mle` are limited by the grid, which by default has one point per spot. On this easy simulated dataset they are therefore only slightly better than the simple estimate. `refine="local_grid"` recalculates the posterior on a finer grid around the best grid point, which removes that limit. These numbers describe this simulation, not real tissue. The last digit can differ between package versions.
@@ -123,6 +128,12 @@ median position error on 353 of 400 cells (spot spacing is 2):
 | `diffusion_constant` | Estimated diffusion constant, in squared coordinate units. |
 
 **`xy_err` is not a calibrated error bar.** It assumes that the model and its fitted parameters are correct, and it ignores the error caused by the grid spacing. Do not read it as a confidence radius. The package has no calibration step.
+
+### Measuring precision without the truth
+
+`get_split_half_error()` splits each nucleus's tag counts at random into two halves, localises each half with the trained model, and returns half the distance between the two estimates. Each half has about half the counts, so this approximates the error at the full count. It measures precision (how much the estimate moves with counting noise), not accuracy: an error shared by both halves, such as a wrong diffusion constant, does not show up. In the quick start the median split-half error was 0.14, against a true median error of 0.16.
+
+By default it compares `xy_refine` with `refine="local_grid"`. Do not use it with `xy_map` or `xy_mle` on a coarse grid: when the posterior is concentrated, both halves land on the same grid point and the error comes out near zero, however far the estimate is from the truth.
 
 `get_simple_position_estimate()` places each nucleus at the spot encoded by its two most abundant tags, or returns `NaN` if no spot carries that pair. It is a method of the model object but uses no fitted parameters, so it can be called before training.
 
@@ -172,14 +183,11 @@ encoder_model.pretrain_encoder(signal="distill", teacher_model=model)
 xy = encoder_model.get_latent_representation()["xy_map"]
 ```
 
-In this mode `xy_map` and `xy_mle` are the same. In the benchmarks so far the grid was more accurate than the encoder, and which pretraining recipe worked best depended on the settings. See the [design notes](examples/encoder_pretraining_notes.md) and the [benchmark script](examples/encoder_pretraining_ablation.py).
+In this mode `xy_map` and `xy_mle` are the same. With its default settings, the [benchmark script](examples/encoder_pretraining_ablation.py) gives a mean distance to the true positions of 0.59 for synthetic-then-distill pretraining, 0.60 for distillation alone and 0.75 for the grid's `xy_map`; without pretraining the encoder fails (34.5). See [the figure](examples/encoder_ablation.png). The ranking depends on count depth and training settings.
 
-## Known limitations
+## Limitations
 
-- **Use a dense count matrix.** A sparse `adata.X` gives wrong positions without an error. Convert it first: `adata.X = adata.X.toarray()`.
-- **Keep the counts in `adata.X`.** With `setup_anndata(layer=...)`, the background noise profile is still calculated from `adata.X`.
-- **`method="VB"` fails with its default prior.** Pass a `LogNormal` prior, for example `prior_diff_const=torch.distributions.LogNormal(0.0, 1.0)`.
-- **Large arrays are slow on a CPU.** The cost grows with nuclei × grid points × tags. The default `make_test_data` array has 2304 spots and 96 tags, and takes far longer to train than the quick start.
+- **Large arrays are slow on a CPU.** The cost grows with nuclei × grid points × tags. The default `make_test_data` array has 2304 spots and 96 tags; with its 1150 nuclei, one training epoch took about 6 seconds on two CPU cores.
 
 ## Tests
 
@@ -193,6 +201,10 @@ The tests use only simulated data and run in under a minute on a CPU.
 ## Citation
 
 scGPS-seq: preprint in preparation. Until it is available, please cite this repository. Patent: WO2022132645A1.
+
+## History
+
+diffusionVAE grew out of an earlier codebase, [Bayesian_spatial](https://github.com/cdelley/Bayesian_spatial), developed over several years alongside the method described in the patent above. This repository is a cleaned rewrite of that code for publication.
 
 ## Package structure
 

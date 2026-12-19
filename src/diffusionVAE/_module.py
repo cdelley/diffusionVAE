@@ -21,6 +21,34 @@ from torch.distributions import (
 from ._base_components import flexFCLayers
 
 
+def _kl_lognormal_gamma(q: LogNormal, p: Gamma) -> torch.Tensor:
+    """Closed-form KL(q || p) for a LogNormal q and a Gamma p (torch has no rule for it).
+
+    With q = LogNormal(mu, s) and p = Gamma(a, b) (b is the rate),
+    ``E_q[log x] = mu`` and ``E_q[x] = exp(mu + s^2 / 2)``, so
+    ``KL = -H(q) - E_q[log p(x)]
+         = -a mu - 1/2 - log s - log(2 pi)/2 - a log b + lgamma(a) + b exp(mu + s^2 / 2)``.
+    """
+    mu, s = q.loc, q.scale
+    a, b = p.concentration, p.rate
+    return (
+        -a * mu
+        - 0.5
+        - torch.log(s)
+        - 0.5 * np.log(2 * np.pi)
+        - a * torch.log(b)
+        + torch.lgamma(a)
+        + b * torch.exp(mu + 0.5 * s**2)
+    )
+
+
+def _kl(q, p) -> torch.Tensor:
+    """KL(q || p), adding the LogNormal-to-Gamma case that torch does not provide."""
+    if isinstance(q, LogNormal) and isinstance(p, Gamma):
+        return _kl_lognormal_gamma(q, p)
+    return kl_divergence(q, p)
+
+
 class Encoder(nn.Module):
     """Encode data of ``n_input`` dimensions into a latent space of ``n_output`` dimensions.
 
@@ -323,7 +351,7 @@ class NoiseModel(nn.Module):
         Parameters
         ----------
         tag_counts
-            Count matrix of shape ``(n_droplets, n_tags)``.
+            Count matrix of shape ``(n_droplets, n_tags)``, dense or sparse.
 
         Returns
         -------
@@ -331,7 +359,14 @@ class NoiseModel(nn.Module):
             Normalised mean tag profile, shape ``(n_tags,)``, scaled by
             ``1 / n_tags`` to preserve relative tag magnitudes.
         """
-        mean_count = np.mean(tag_counts, axis=0)
+        if hasattr(tag_counts, "toarray"):
+            # A sparse matrix's mean is a (1, n_tags) matrix, which broadcast the noise
+            # term into a wrong shape and silently corrupted positions. Flatten it and
+            # keep the dtype np.mean gives for dense input (float32 stays float32).
+            dtype = np.mean(np.zeros(1, dtype=tag_counts.dtype)).dtype
+            mean_count = np.asarray(tag_counts.mean(axis=0)).ravel().astype(dtype)
+        else:
+            mean_count = np.mean(tag_counts, axis=0)
         normalized_mean_count = mean_count / tag_counts.shape[1]
         return normalized_mean_count
 
@@ -351,9 +386,9 @@ class DiffusionModuleVB(BaseModuleClass):
       Per-cell noise fractions are predicted by a neural network.
     - ``"VB"`` — The diffusion constant is treated as a latent variable with
       a ``LogNormal`` variational posterior; the noise fraction has a ``Beta``
-      prior and posterior. Needs a ``prior_diff_const`` with a KL divergence
-      from ``LogNormal`` registered in torch, e.g. another ``LogNormal``; the
-      default ``Gamma`` prior has none and raises ``NotImplementedError``.
+      prior and posterior. The KL divergence to the default ``Gamma`` prior is
+      computed in closed form (:func:`_kl_lognormal_gamma`); other priors need a
+      KL rule registered in torch.
 
     Parameters
     ----------
@@ -703,6 +738,8 @@ class DiffusionModuleVB(BaseModuleClass):
             "diff_const": diff_const,
             "lambda_noise": lambda_noise,
             "precomputed_distances": precomputed_distances,
+            # the loss uses the Poisson distribution, not a sample from it
+            "sample_counts": False,
         }
 
     @auto_move_data
@@ -714,6 +751,7 @@ class DiffusionModuleVB(BaseModuleClass):
         scale,
         lambda_noise,
         precomputed_distances,
+        sample_counts: bool = True,
         **kwargs
     ):
         """Run the generative model.
@@ -738,6 +776,10 @@ class DiffusionModuleVB(BaseModuleClass):
         precomputed_distances
             Precomputed squared distances ``(n_positions, n_spots)`` or
             ``None``.
+        sample_counts
+            If ``False``, skip the Poisson draw and return ``expected_counts=None``.
+            Training and position inference use only the distribution, and the
+            draw over the whole grid costs more than the rest of a training step.
 
         Returns
         -------
@@ -780,7 +822,7 @@ class DiffusionModuleVB(BaseModuleClass):
         lambda_scaled = lambda_scaled.clamp_min(self.dist_eps)
 
         expected_counts_dist = torch.distributions.Poisson(lambda_scaled)
-        expected_counts = expected_counts_dist.sample()
+        expected_counts = expected_counts_dist.sample() if sample_counts else None
 
         return {
             "lambda_signal": lambda_signal,
@@ -836,7 +878,7 @@ class DiffusionModuleVB(BaseModuleClass):
                 kl_z = kl_z.sum(-1)
 
             if self.method == "VB":
-                kl_diff = kl_divergence(inference_outputs["diff_dist"], self.prior_diffusion)
+                kl_diff = _kl(inference_outputs["diff_dist"], self.prior_diffusion)
                 kl_noise = kl_divergence(
                     inference_outputs["noise_epsilon_dist"], self.prior_noise
                 )
@@ -867,7 +909,7 @@ class DiffusionModuleVB(BaseModuleClass):
             diff_dist = inference_outputs["diff_dist"]
             noise_epsilon_dist = inference_outputs["noise_epsilon_dist"]
 
-            kl_divergence_diffusion = kl_divergence(diff_dist, self.prior_diffusion)
+            kl_divergence_diffusion = _kl(diff_dist, self.prior_diffusion)
             kl_divergence_noise = kl_divergence(noise_epsilon_dist, self.prior_noise)
             kl_divergence_complete = (
                 self.loss_aggregation(kl_divergence_noise) + kl_divergence_diffusion

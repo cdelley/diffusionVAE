@@ -5,7 +5,7 @@ import scvi
 
 from diffusionVAE import DiffusionVI, make_test_data
 
-scvi.settings.seed = 0  # seeds numpy and torch, for the simulation and the training
+scvi.settings.seed = 0  # seeds the training; make_test_data has its own seed
 
 # Simulate 400 cells on a 16 x 16 array whose spots each carry two of 32 tags.
 # Neighbouring spots are 2 units apart.
@@ -55,3 +55,7 @@ print(f"median position error on {assigned.sum()} of {adata.n_obs} cells (spot s
 for name, xy in estimates.items():
     error = np.linalg.norm(xy - truth, axis=1)
     print(f"  {name:<37}{np.median(error[assigned]):.2f}")
+
+# Precision without knowing the truth: localise two random halves of each cell's counts.
+split = model.get_split_half_error(seed=0)
+print(f"median split-half error (xy_refine): {np.median(split['split_half_error']):.2f}")

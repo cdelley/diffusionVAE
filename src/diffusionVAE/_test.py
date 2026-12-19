@@ -43,7 +43,8 @@ class make_test_data(DiffusionDecoder):
     hexagonal : bool, default=False
         If True, spots are arranged in a hexagonal grid.
     seed : int, default=7
-        Seed for the random number generator.
+        Seed for the random array layout and for the Poisson draw of the counts. The cell
+        positions use the separate ``seed`` of :meth:`generate_data` (pass it via kwargs).
     **kwargs
         Additional keyword arguments passed to self.generate_data function
     """
@@ -99,48 +100,51 @@ class make_test_data(DiffusionDecoder):
             self.x_img = self.x_img[:downsample]
             self.y_img = self.y_img[:downsample]
 
-        # generate tag counts
-        if approach == "abs":
-            super().__init__(
-                self.encodings,
-                torch.tensor(self.x_enc),
-                torch.tensor(self.y_enc),
-            )
-            self.lambda_signal = self.forward(
-                z = z,
-                diffusion_constant = diffusion_constant,
-            ) * scale
-            self.combined_rate = self.lambda_signal + lambda_noise
+        # generate tag counts; `seed` also fixes the Poisson draw, without touching the
+        # global torch random state
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(seed)
+            if approach == "abs":
+                super().__init__(
+                    self.encodings,
+                    torch.tensor(self.x_enc),
+                    torch.tensor(self.y_enc),
+                )
+                self.lambda_signal = self.forward(
+                    z = z,
+                    diffusion_constant = diffusion_constant,
+                ) * scale
+                self.combined_rate = self.lambda_signal + lambda_noise
 
-            # sample from Poisson
-            self.count_data = torch.distributions.Poisson(self.combined_rate).sample()
+                # sample from Poisson
+                self.count_data = torch.distributions.Poisson(self.combined_rate).sample()
 
-        elif approach == "rel":
-            if lambda_noise > 1:
-                print("for approach 'rel' lambda>_noise must be [0,1]")
+            elif approach == "rel":
+                if lambda_noise > 1:
+                    print("for approach 'rel' lambda>_noise must be [0,1]")
+                    raise ValueError
+                module = DiffusionModuleVB(
+                    n_input=self.n_labels,
+                    encodings=self.encodings,
+                    encoding_x=self.x_enc,
+                    encoding_y=self.y_enc,
+                    method="MLE",
+                    grid_approximation=False,
+                )
+                out_dic = module.generative(
+                    z=z,
+                    diff_const=diffusion_constant,
+                    noise_epsilon=lambda_noise,
+                    scale=scale,
+                    lambda_noise=torch.ones(self.n_labels)/self.n_labels,
+                    precomputed_distances=None,
+                )
+                self.lambda_signal = out_dic['lambda_signal']*scale
+                self.count_data = out_dic['expected_counts']
+                self.combined_rate = out_dic['lambda_scaled']
+            else:
+                print(f"approach must be 'abs' or'rel' but was '{approach}'")
                 raise ValueError
-            module = DiffusionModuleVB(
-                n_input=self.n_labels,
-                encodings=self.encodings,
-                encoding_x=self.x_enc,
-                encoding_y=self.y_enc,
-                method="MLE",
-                grid_approximation=False,
-            )
-            out_dic = module.generative(
-                z=z,
-                diff_const=diffusion_constant,
-                noise_epsilon=lambda_noise,
-                scale=scale,
-                lambda_noise=torch.ones(self.n_labels)/self.n_labels,
-                precomputed_distances=None,
-            )
-            self.lambda_signal = out_dic['lambda_signal']*scale
-            self.count_data = out_dic['expected_counts']
-            self.combined_rate = out_dic['lambda_scaled']
-        else:
-            print(f"approach must be 'abs' or'rel' but was '{approach}'")
-            raise ValueError
 
         adata = ad.AnnData(X = np.array(self.count_data))
         adata.layers['rate_signal'] = np.array(self.lambda_signal)

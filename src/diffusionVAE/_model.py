@@ -24,6 +24,7 @@ from ._pretrain import (
     grid_distillation_targets,
     make_default_samplers,
     refine_positions_gaussian,
+    registered_counts,
     simulate_position_batch,
 )
 
@@ -82,7 +83,9 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         self.spot_xpos = spot_xpos
         self.spot_ypos = spot_ypos
 
-        noise_dist = NoiseModel.get_average(adata.X)
+        # the counts registered by setup_anndata (adata.X or the chosen layer)
+        counts = self.adata_manager.get_from_registry(REGISTRY_KEYS.X_KEY)
+        noise_dist = NoiseModel.get_average(counts)
 
         self.module = DiffusionModuleVB(
             n_input=self.summary_stats.n_vars,
@@ -308,13 +311,14 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
                 scale,
                 noise_dist,
                 generative_input['precomputed_distances'],
+                sample_counts=False,
             )
-            expected_counts = generative_outputs["expected_counts"]
             expected_counts_dist = generative_outputs["expected_counts_dist"]
+            device = generative_outputs["lambda_scaled"].device
 
             # calculate log likelihood of the tag counts to get the positions
-            observed_counts = observed_counts.to(expected_counts.device)
-            xy =  xy.to(expected_counts.device)
+            observed_counts = observed_counts.to(device)
+            xy =  xy.to(device)
             llik, logpostprob = self.module.post_prob(observed_counts, expected_counts_dist)
             x_map, y_map, xy_err = self.module.position_and_variance(logpostprob, xy)
             x_mle, y_mle = self.module.MLE_position_estimate(logpostprob, xy)
@@ -470,7 +474,10 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
         Returns
         -------
         dict
-            ``{"loss": [...], "rmse": [...]}`` training history.
+            ``{"loss": [...], "rmse": [...]}`` training history. Despite its name, ``rmse``
+            is the mean distance to the true positions when ``signal`` includes
+            ``"synthetic"``; with ``signal="distill"`` it is the root-mean-square distance
+            between the student and teacher means.
         """
         if self.module.position_inference != "encoder":
             raise ValueError("pretrain_encoder requires position_inference='encoder'.")
@@ -567,6 +574,96 @@ class DiffusionVI(VAEMixin, UnsupervisedTrainingMixin, BaseModelClass):
             p.requires_grad_(saved[id(p)])
         module.eval()
         return history
+
+    def get_split_half_error(
+        self,
+        adata: AnnData | None = None,
+        indices: Sequence[int] | None = None,
+        seed: int = 0,
+        position_key: str = "xy_refine",
+        batch_size: int | None = None,
+        **latent_kwargs,
+    ) -> dict:
+        """Estimate each cell's localisation precision empirically by splitting its counts.
+
+        Each cell's tag counts are split at random into two halves (each count goes to
+        either half with probability 1/2, i.e. a binomial split), and each half is
+        localised separately with the trained model. The two halves are independent
+        samples of the same cell, so the distance between their estimates measures how
+        much the estimate moves with counting noise. Half that distance is returned as
+        the per-cell split-half error, an estimate of the full-count error: each half
+        has about half the counts, so its error is about sqrt(2) times larger, and the
+        difference of two such errors is about twice the full-count error.
+
+        This measures precision (reproducibility), not accuracy: an error shared by both
+        halves, such as a wrong diffusion constant or a distorted array, does not show up.
+
+        The diffusion constant is kept as trained; the per-cell noise fraction is
+        predicted again from each half.
+
+        Parameters
+        ----------
+        adata
+            AnnData with integer counts. If None, uses the AnnData the model was set up with.
+        indices
+            Indices of the cells to use. If None, all cells are used.
+        seed
+            Seed for the random split.
+        position_key
+            Position estimate to compare, a key of :meth:`get_latent_representation`.
+            The default ``"xy_refine"`` uses ``refine="local_grid"`` unless ``latent_kwargs``
+            sets ``refine``. Avoid ``"xy_map"`` and ``"xy_mle"`` on a coarse grid: when the
+            posterior is concentrated, both halves land on the same grid point and the
+            error comes out near zero, however large the true error.
+        batch_size
+            Minibatch size for inference.
+        **latent_kwargs
+            Passed to :meth:`get_latent_representation` for both halves, e.g.
+            ``refine="local_grid"``.
+
+        Returns
+        -------
+        dict
+            ``split_half_error`` (n_cells,): half the distance between the two estimates,
+            in array coordinate units. ``xy_half1`` and ``xy_half2`` (n_cells, 2): the
+            two estimates.
+        """
+        if position_key == "xy_refine":
+            latent_kwargs.setdefault("refine", "local_grid")
+        adata = self._validate_anndata(adata)
+        counts = registered_counts(self, adata, indices)
+        if not np.array_equal(counts, np.round(counts)) or (counts < 0).any():
+            raise ValueError("split-half needs non-negative integer counts.")
+        rng = np.random.default_rng(seed)
+        half1 = rng.binomial(counts.astype(np.int64), 0.5)
+        halves = (half1, counts.astype(np.int64) - half1)
+
+        registry = self.adata_manager.data_registry[REGISTRY_KEYS.X_KEY]
+        obs = adata.obs if indices is None else adata.obs.iloc[np.asarray(indices)]
+        positions = []
+        for half in halves:
+            # A new AnnData, so scvi-tools registers it afresh and localises these counts.
+            half_adata = AnnData(
+                X=half.astype(np.float32), obs=obs.copy(), var=adata.var.copy()
+            )
+            if registry.attr_name == "layers":
+                half_adata.layers[registry.attr_key] = half_adata.X.copy()
+            latents = self.get_latent_representation(
+                adata=half_adata, batch_size=batch_size, **latent_kwargs
+            )
+            if position_key not in latents or len(latents[position_key]) == 0:
+                raise KeyError(
+                    f"get_latent_representation returned no {position_key!r}; "
+                    "for 'xy_refine' pass refine='local_grid' or refine='gaussian'."
+                )
+            positions.append(np.asarray(latents[position_key]))
+
+        distance = np.linalg.norm(positions[0] - positions[1], axis=1)
+        return {
+            "split_half_error": distance / 2,
+            "xy_half1": positions[0],
+            "xy_half2": positions[1],
+        }
 
     def get_simple_position_estimate(
         self,

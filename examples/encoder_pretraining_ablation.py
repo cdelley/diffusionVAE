@@ -9,14 +9,11 @@ and lie within the array, the position error of:
   * ``synthetic``  -- encoder supervised-pretrained on decoder-simulated data
   * ``distill``    -- encoder distilled from the grid teacher's posterior (moments)
   * ``both``       -- synthetic + distillation losses summed every step
-  * ``sequential`` -- synthetic pretraining, then distillation (the best combination)
+  * ``sequential`` -- synthetic pretraining, then distillation
 
-Reports RMSE vs ground truth and vs the grid, plus wall-clock per method, and
-(unless --no-plot) writes a scatter + bar figure next to this script.
-
-See ``encoder_pretraining_notes.md`` for the design rationale and the empirical
-findings (coordinate normalisation, noise matching, the distill mean-MSE fix for
-fringe shrinkage, why distill beats synthetic, etc.).
+Reports the mean distance to the ground truth and to the grid estimate, plus
+wall-clock time per method, and (unless --no-plot) writes a scatter + bar figure
+next to this script.
 
 Run (CPU is fine)::
 
@@ -45,7 +42,7 @@ import torch
 from diffusionVAE import DiffusionVI, grid_distillation_targets, make_test_data
 
 
-def rmse(a, b):
+def mean_error(a, b):
     """Return the mean Euclidean distance between two sets of positions."""
     return float(np.sqrt(((np.asarray(a) - np.asarray(b)) ** 2).sum(1)).mean())
 
@@ -123,9 +120,9 @@ def main():
     DiffusionVI.setup_anndata(adata, batch_key="batch")
     span = float(np.hypot(t.x_enc.max() - t.x_enc.min(), t.y_enc.max() - t.y_enc.min()))
     print(f"cells={adata.n_obs} tags={adata.n_vars} counts/cell~{adata.X.sum(1).mean():.0f} "
-          f"array-span={span:.1f} random-RMSE~{span / np.sqrt(6):.2f}\n")
+          f"array-span={span:.1f} random-guess error~{span / np.sqrt(6):.2f}\n")
 
-    results = {}      # name -> dict(pred, rmse_gt, rmse_grid, secs)
+    results = {}      # name -> dict(pred, err_gt, err_grid, secs)
     preds = {}
 
     # ----- baselines: simple + grid teacher ------------------------------------
@@ -143,13 +140,13 @@ def main():
     grid_secs = time.time() - tg0
     grid_xy = grid.get_latent_representation(batch_size=grid_bs)["xy_map"]
     preds["grid"] = grid_xy
-    results["grid"] = {"rmse_gt": rmse(grid_xy, gt), "rmse_grid": 0.0, "secs": grid_secs}
+    results["grid"] = {"err_gt": mean_error(grid_xy, gt), "err_grid": 0.0, "secs": grid_secs}
 
     simple = grid.get_simple_position_estimate()
     ok = ~np.isnan(simple[:, 0])
     preds["simple"] = simple
-    results["simple"] = {"rmse_gt": rmse(simple[ok], gt[ok]),
-                         "rmse_grid": rmse(simple[ok], grid_xy[ok]), "secs": 0.0}
+    results["simple"] = {"err_gt": mean_error(simple[ok], gt[ok]),
+                         "err_grid": mean_error(simple[ok], grid_xy[ok]), "secs": 0.0}
 
     # teacher diagnostics: posterior spread (moments) + multimodality (gaussian_fit)
     spread = grid_distillation_targets(grid, method="moments", batch_size=grid_bs)["fit_residual"]
@@ -183,23 +180,25 @@ def main():
             layer_dims=layer_dims, **kw)
         preds[name] = xy_post
         results[name] = {
-            "rmse_gt": rmse(xy_post, gt), "rmse_grid": rmse(xy_post, grid_xy), "secs": secs,
-            "rmse_pre": (rmse(xy_pre, gt) if xy_pre is not None else float("nan")),
+            "err_gt": mean_error(xy_post, gt),
+            "err_grid": mean_error(xy_post, grid_xy),
+            "secs": secs,
+            "err_pre": (mean_error(xy_pre, gt) if xy_pre is not None else float("nan")),
         }
         del model
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     # ----- report ---------------------------------------------------------------
-    # rmse_pre is the encoder straight after pretraining; rmse_gt is after ELBO
+    # err_pre is the encoder straight after pretraining; err_gt is after ELBO
     # fine-tuning. On this fully-synthetic benchmark there is no sim->real gap,
     # so fine-tuning often drifts the encoder; on real data it adapts it.
-    print(f"{'method':<12}{'RMSE pre-FT':>13}{'RMSE post-FT':>14}"
+    print(f"{'method':<12}{'error pre-FT':>13}{'error post-FT':>14}"
           f"{'vs grid':>10}{'time (s)':>10}")
     for name in ["simple", "grid", "no_pretrain", "synthetic", "distill", "both", "sequential"]:
         r = results[name]
-        pre = "  -  " if np.isnan(r.get("rmse_pre", float("nan"))) else f"{r['rmse_pre']:.3f}"
-        print(f"{name:<12}{pre:>13}{r['rmse_gt']:>14.3f}{r['rmse_grid']:>10.3f}"
+        pre = "  -  " if np.isnan(r.get("err_pre", float("nan"))) else f"{r['err_pre']:.3f}"
+        print(f"{name:<12}{pre:>13}{r['err_gt']:>14.3f}{r['err_grid']:>10.3f}"
               f"{r['secs']:>10.1f}")
 
     if args.no_plot:
@@ -212,7 +211,7 @@ def main():
         ax.scatter(gt[:, 0], gt[:, 1], s=6, c="0.6", label="GT")
         xy = preds[name]
         ax.scatter(xy[:, 0], xy[:, 1], s=6, c="C3", label="pred")
-        ax.set_title(f"{name}\nRMSE(GT)={results[name]['rmse_gt']:.2f}")
+        ax.set_title(f"{name}\nmean error={results[name]['err_gt']:.2f}")
         ax.set_aspect("equal")
         ax.set_xticks([])
         ax.set_yticks([])
@@ -224,9 +223,9 @@ def main():
     for ax in axes[1, :]:
         ax.remove()
     axbar = fig.add_subplot(gs[1, :])
-    axbar.bar(list(order), [results[n]["rmse_gt"] for n in order], color="C3")
+    axbar.bar(list(order), [results[n]["err_gt"] for n in order], color="C3")
     axbar.axhline(span / np.sqrt(6), ls="--", c="k", label="random guess")
-    axbar.set_ylabel("RMSE vs ground truth")
+    axbar.set_ylabel("mean distance to ground truth")
     axbar.legend()
     fig.tight_layout()
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "encoder_ablation.png")

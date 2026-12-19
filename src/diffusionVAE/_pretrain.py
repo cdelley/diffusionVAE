@@ -20,7 +20,21 @@ from collections.abc import Callable
 
 import numpy as np
 import torch
+from scvi import REGISTRY_KEYS
 from torch.distributions import MultivariateNormal
+
+
+def registered_counts(model, adata=None, indices=None) -> np.ndarray:
+    """Return the counts registered by ``setup_anndata`` (``X`` or a layer) as a dense array."""
+    adata = model._validate_anndata(adata)
+    counts = model.get_anndata_manager(adata, required=True).get_from_registry(
+        REGISTRY_KEYS.X_KEY
+    )
+    if indices is not None:
+        counts = counts[np.asarray(indices)]
+    if hasattr(counts, "toarray"):
+        counts = counts.toarray()
+    return np.asarray(counts)
 
 
 def encoder_input(module, counts: torch.Tensor, diff_const) -> torch.Tensor:
@@ -100,7 +114,7 @@ def simulate_position_batch(
 
 
 def twoD_Gaussian(xy, amplitude, xo, yo, sigma_x, sigma_y, theta, offset):
-    """Rotated 2D Gaussian (lifted from the scSpatialGenomics_Paper notebook)."""
+    """Rotated 2D Gaussian (as in the scSpatialGenomics analysis code)."""
     x, y = xy
     xo = float(xo)
     yo = float(yo)
@@ -248,8 +262,7 @@ def grid_distillation_targets(
     x_test = module.x_test.cpu().numpy()
     y_test = module.y_test.cpu().numpy()
 
-    counts = adata[indices].X if indices is not None else adata.X
-    counts = np.asarray(counts.todense() if hasattr(counts, "todense") else counts)
+    counts = registered_counts(model, adata, indices)
 
     if method == "moments":
         xy = np.stack([x_test, y_test], axis=1)              # (n_grid, 2)
@@ -312,7 +325,7 @@ def make_default_samplers(model, D_range=None, epsilon_range=None, libsize_range
             return _uniform((n,), *epsilon_range)
 
     if libsize_range is None:
-        totals = np.asarray(model.adata.X.sum(axis=1)).ravel().astype(np.float32)
+        totals = registered_counts(model).sum(axis=1).astype(np.float32)
         def libsize_sampler(n):
             return torch.tensor(np.random.choice(totals, size=n))
     else:

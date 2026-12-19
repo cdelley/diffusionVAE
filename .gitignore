@@ -66,3 +66,9 @@ docs/api/
 .env
 .envrc
 *.bak
+
+# Personal notes for coding assistants (kept local)
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+examples/encoder_pretraining_notes.md
